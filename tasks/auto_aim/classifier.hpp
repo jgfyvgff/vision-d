@@ -19,6 +19,8 @@ public:
   void ovclassify(Armor & armor);
 
 private:
+  // Gamma LUT 仅作用于 Tiny 分类器输入，不改变检测器使用的原始图像坐标。
+  cv::Mat gamma_lut_;
   cv::dnn::Net net_;
   ov::Core core_;
   ov::CompiledModel compiled_model_;

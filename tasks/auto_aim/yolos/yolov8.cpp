@@ -14,8 +14,11 @@
 
 namespace auto_aim
 {
-YOLOV8::YOLOV8(const std::string & config_path, bool debug)
-: classifier_(config_path), detector_(config_path), debug_(debug)
+YOLOV8::YOLOV8(
+  const std::string & config_path, bool debug, YoloPerformanceMode performance_mode,
+  std::shared_ptr<ov::CompiledModel> shared_model)
+: classifier_(config_path), detector_(config_path), config_path_(config_path),
+  debug_(debug), performance_mode_(performance_mode)
 {
   auto yaml = YAML::LoadFile(config_path);
 
@@ -35,27 +38,41 @@ YOLOV8::YOLOV8(const std::string & config_path, bool debug)
   save_path_ = "imgs";
   std::filesystem::create_directory(save_path_);
 
-  auto model = core_.read_model(model_path_);
-  ov::preprocess::PrePostProcessor ppp(model);
-  auto & input = ppp.input();
+  if (shared_model) {
+    compiled_model_ = std::move(shared_model);
+  } else {
+    auto model = core_.read_model(model_path_);
+    ov::preprocess::PrePostProcessor ppp(model);
+    auto & input = ppp.input();
 
-  input.tensor()
-    .set_element_type(ov::element::u8)
-    .set_shape({1, 416, 416, 3})
-    .set_layout("NHWC")
-    .set_color_format(ov::preprocess::ColorFormat::BGR);
+    input.tensor()
+      .set_element_type(ov::element::u8)
+      .set_shape({1, 416, 416, 3})
+      .set_layout("NHWC")
+      .set_color_format(ov::preprocess::ColorFormat::BGR);
 
-  input.model().set_layout("NCHW");
+    input.model().set_layout("NCHW");
 
-  input.preprocess()
-    .convert_element_type(ov::element::f32)
-    .convert_color(ov::preprocess::ColorFormat::RGB)
-    .scale(255.0);
+    input.preprocess()
+      .convert_element_type(ov::element::f32)
+      .convert_color(ov::preprocess::ColorFormat::RGB)
+      .scale(255.0);
 
-  // TODO: ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY)
-  model = ppp.build();
-  compiled_model_ = core_.compile_model(
-    model, device_, ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+    model = ppp.build();
+    const auto hint = performance_mode_ == YoloPerformanceMode::Throughput
+      ? ov::hint::PerformanceMode::THROUGHPUT
+      : ov::hint::PerformanceMode::LATENCY;
+    compiled_model_ = std::make_shared<ov::CompiledModel>(core_.compile_model(
+      model, device_, ov::hint::performance_mode(hint)));
+  }
+  infer_request_ = compiled_model_->create_infer_request();
+}
+
+std::unique_ptr<YOLOBase> YOLOV8::create_worker() const
+{
+  // CompiledModel 可并发创建请求；每个通道单独持有 InferRequest 和分类器。
+  return std::make_unique<YOLOV8>(
+    config_path_, debug_, performance_mode_, compiled_model_);
 }
 
 std::list<Lightbar> YOLOV8::detect_lightbars(const cv::Mat & bgr_img)
@@ -96,12 +113,11 @@ std::list<Armor> YOLOV8::detect(const cv::Mat & raw_img, int frame_count)
   ov::Tensor input_tensor(ov::element::u8, {1, 416, 416, 3}, input.data);
 
   /// infer
-  auto infer_request = compiled_model_.create_infer_request();
-  infer_request.set_input_tensor(input_tensor);
-  infer_request.infer();
+  infer_request_.set_input_tensor(input_tensor);
+  infer_request_.infer();
 
   // postprocess
-  auto output_tensor = infer_request.get_output_tensor();
+  auto output_tensor = infer_request_.get_output_tensor();
   auto output_shape = output_tensor.get_shape();
   cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
 

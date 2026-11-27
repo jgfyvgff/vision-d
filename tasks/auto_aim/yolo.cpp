@@ -1,5 +1,8 @@
 #include "yolo.hpp"
 
+#include <stdexcept>
+#include <utility>
+
 #include <yaml-cpp/yaml.h>
 
 #include "yolos/yolo11.hpp"
@@ -8,13 +11,14 @@
 
 namespace auto_aim
 {
-YOLO::YOLO(const std::string & config_path, bool debug)
+YOLO::YOLO(
+  const std::string & config_path, bool debug, YoloPerformanceMode performance_mode)
 {
   auto yaml = YAML::LoadFile(config_path);
   auto yolo_name = yaml["yolo_name"].as<std::string>();
 
   if (yolo_name == "yolov8") {
-    yolo_ = std::make_unique<YOLOV8>(config_path, debug);
+    yolo_ = std::make_unique<YOLOV8>(config_path, debug, performance_mode);
   }
 
   else if (yolo_name == "yolo11") {
@@ -28,6 +32,17 @@ YOLO::YOLO(const std::string & config_path, bool debug)
   else {
     throw std::runtime_error("Unknown yolo name: " + yolo_name + "!");
   }
+}
+
+YOLO::YOLO(std::unique_ptr<YOLOBase> yolo) : yolo_(std::move(yolo)) {}
+
+std::unique_ptr<YOLO> YOLO::create_worker() const
+{
+  auto worker = yolo_->create_worker();
+  if (!worker) {
+    throw std::runtime_error("This YOLO backend does not support independent inference workers");
+  }
+  return std::unique_ptr<YOLO>(new YOLO(std::move(worker)));
 }
 
 std::list<Armor> YOLO::detect(const cv::Mat & img, int frame_count)

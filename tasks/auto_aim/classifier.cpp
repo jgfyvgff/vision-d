@@ -1,5 +1,8 @@
 #include "classifier.hpp"
 
+#include <cmath>
+#include <stdexcept>
+
 #include <yaml-cpp/yaml.h>
 
 namespace auto_aim
@@ -7,6 +10,18 @@ namespace auto_aim
 Classifier::Classifier(const std::string & config_path)
 {
   auto yaml = YAML::LoadFile(config_path);
+  const double gamma = yaml["classifier_gamma"].IsDefined()
+                         ? yaml["classifier_gamma"].as<double>() : 1.0;
+  if (!std::isfinite(gamma) || gamma <= 0.0 || gamma > 4.0) {
+    throw std::invalid_argument("classifier_gamma must be finite and in (0, 4]");
+  }
+  if (gamma != 1.0) {
+    gamma_lut_ = cv::Mat(1, 256, CV_8UC1);
+    for (int value = 0; value < 256; ++value) {
+      gamma_lut_.at<unsigned char>(0, value) = static_cast<unsigned char>(
+        255.0 * std::pow(value / 255.0, gamma));
+    }
+  }
   auto model = yaml["classify_model"].as<std::string>();
   net_ = cv::dnn::readNetFromONNX(model);
   auto ovmodel = core_.read_model(model);
@@ -37,6 +52,7 @@ void Classifier::classify(Armor & armor)
   }
   auto roi = cv::Rect(0, 0, w, h);
   cv::resize(gray, input(roi), {w, h});
+  if (!gamma_lut_.empty()) cv::LUT(input, gamma_lut_, input);
 
   auto blob = cv::dnn::blobFromImage(input, 1.0 / 255.0, cv::Size(), cv::Scalar());
 
@@ -83,6 +99,7 @@ void Classifier::ovclassify(Armor & armor)
 
   auto roi = cv::Rect(0, 0, w, h);
   cv::resize(gray, input(roi), {w, h});
+  if (!gamma_lut_.empty()) cv::LUT(input, gamma_lut_, input);
   // Normalize the input image to [0, 1] range
   input.convertTo(input, CV_32F, 1.0 / 255.0);
 
