@@ -1,0 +1,225 @@
+# enemy_color: "red"
+enemy_color: "blue"
+
+
+#####-----神经网络参数-----#####
+yolo_name: yolov8
+infer_workers: 2 # 默认双推理通道
+infer_mode: throughput # 多通道吞吐模式，命令行参数可覆盖
+classify_model: assets/tiny_resnet.onnx
+yolo11_model_path: assets/yolo11.xml
+yolov8_model_path: assets/yolov8.xml
+yolov5_model_path: assets/yolov5.xml
+device: GPU
+# Gamma 提亮仅作用于裁出的装甲数字分类图。
+classifier_gamma: 0.5
+min_confidence: 0.7
+use_traditional: true
+
+#####-----ROI-----#####
+roi:
+  x: 420
+  y: 50
+  width: 600
+  height: 600
+
+use_roi: false
+
+#####-----USB相机参数-----#####
+image_width: 1280
+image_height: 720
+usb_frame_rate: 30
+usb_exposure: 40 # V4L2绝对曝光单位100us，即4ms；长曝光会限制可达到的帧率
+usb_gamma: 160
+usb_gain: 10 #0-96
+# cameras 列表中的值可分别覆盖每台设备；以上 USB 值保留为旧配置回退值。
+
+#####-----相机拓扑与方位-----#####
+# UVC角度均相对前向云台坐标系。149度对角FOV按1280x720等距鱼眼模型初估，
+# 两台UVC取正负103.9度，使其与主相机之间的三个盲区约为22.3度；实机标定后替换。
+cameras:
+  - role: front
+    type: hikrobot
+    vid_pid: "2bdf:0001"
+    exposure_ms: 2
+    gain: 16.9
+    frame_rate_fps: 150 # 帧/秒
+    yaw_offset_deg: 0
+    pitch_offset_deg: 0
+
+  - role: left
+    type: uvc
+    device: "video2"
+    yaw_offset_deg: 103.9
+    pitch_offset_deg: 0
+    fov_h_deg: 129.9
+    fov_v_deg: 73.1
+    frame_rate_fps: 30 # 请求帧率，单位帧/秒
+    usb_exposure: 50 # 100us单位，即4ms
+    usb_gain: 10 # UVC设备控件刻度
+    usb_gamma: 160 # UVC设备控件刻度
+
+  - role: right
+    type: uvc
+    device: "video0"
+    yaw_offset_deg: -103.9
+    pitch_offset_deg: 0
+    fov_h_deg: 129.9
+    fov_v_deg: 73.1
+    frame_rate_fps: 30 # 请求帧率，单位帧/秒
+    usb_exposure: 50 # 100us单位，即4ms
+    usb_gain: 10 # UVC设备控件刻度
+    usb_gamma: 160 # UVC设备控件刻度
+
+#####-----传统方法参数-----#####
+threshold: 150
+max_angle_error: 45 # degree
+min_lightbar_ratio: 1.5
+max_lightbar_ratio: 20
+min_lightbar_length: 8
+min_armor_ratio: 1
+max_armor_ratio: 5
+max_side_ratio: 1.5
+max_rectangular_error: 25 # degree
+min_confidence: 0.7
+
+#####-----USB云台通信参数-----#####
+com_port: "/dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_206C327D4232-if00"
+# 周期下发配置：115200 波特率，主机每 1 ms 发送一次最新命令（不积压历史帧）。
+gimbal_baudrate: 115200
+gimbal_command_tx_hz: 1000
+gimbal_command_timeout_ms: 50 # 视觉命令超时后保留角度但强制清除开火位
+# 串口偏移用于修正原始反馈姿态查询时刻；负值使查询时刻提前，单位 us。
+serial_send_to_image_microseconds: -3750
+#####-----tracker参数-----#####
+min_detect_count: 5
+max_temp_lost_count: 25
+outpost_max_temp_lost_count: 75
+candidate_target_separation_m: 0.65 # m，候选目标必须与主目标预测装甲板保持的最小距离
+
+# Tracker/EKF 参数。P0 对角线顺序：[x,vx,y,vy,z,vz,rot_z,角速度,r,l,h,rot_y,rot_x]。
+# 平移、半径和高度方差单位为 m² 或 (m/s)²；SO(3)姿态与角速度方差单位为 rad² 或 (rad/s)²。
+balance_radius: 0.2 # m，哨兵旧版双装甲目标半径
+outpost_radius: 0.2765 # m
+base_radius: 0.3205 # m
+standard_radius: 0.22 # m，沿用同车 SRM 实测值
+balance_initial_covariance_diagonal: [1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1, 0.25, 0.25]
+outpost_initial_covariance_diagonal: [1, 64, 1, 64, 1, 81, 0.4, 100, 1e-4, 0, 0, 0.25, 0.25]
+base_initial_covariance_diagonal: [1, 64, 1, 64, 1, 64, 0.4, 100, 1e-4, 0, 0, 0.25, 0.25]
+standard_initial_position_variance: 1.0 # m²
+standard_initial_velocity_variance: 64.0 # (m/s)²
+standard_initial_center_yaw_variance: 0.4 # rad²
+standard_initial_tilt_variance: 0.25 # rad²，roll/pitch 初始 SO(3) 局部误差方差
+standard_initial_angular_velocity_variance: 100.0 # (rad/s)²
+standard_radius_variance: 0.0004 # m²，对应 2 cm 软先验
+standard_radius_delta_variance: 0.000001 # m²，两组半径差约束方差
+standard_height_delta_variance: 1.0 # m²
+standard_geometry_constraint: false
+standard_radius_delta_constraint: true
+# 同车双板首次建轨用两个装甲板共同选择 IPPE 分支；门限单位为原图像素。
+standard_joint_bootstrap_enabled: true
+standard_joint_bootstrap_corner_rms_max_px: 50.0
+# 关联资格门：超过此四角 RMS 的板不得进入像素 ESEKF。
+association_image_corner_rms_max_px: 50.0
+standard_capture_bootstrap_updates: 0
+standard_translation_acceleration_variance: 100.0 # m²/s⁴
+standard_angular_acceleration_variance: 400.0 # rad²/s⁴
+balance_translation_acceleration_variance: 100.0 # m²/s⁴
+balance_angular_acceleration_variance: 400.0 # rad²/s⁴
+outpost_translation_acceleration_variance: 10.0 # m²/s⁴
+outpost_angular_acceleration_variance: 0.1 # rad²/s⁴
+base_translation_acceleration_variance: 100.0 # m²/s⁴
+base_angular_acceleration_variance: 400.0 # rad²/s⁴
+# AWAKENING 风格整车 UVL 观测；设为 pnp_ypd 可在离线回放中对照旧更新。
+tracker_observation_model: uvl
+yaw_optimization_enabled: false # SO(3) 初值保留 PnP 的完整姿态，避免简化 yaw 模型单独改写姿态
+esekf_iter_num: 5
+qxyz_common: [3.0, 3.0, 0.1] # 车体系平移加速度噪声方差
+qyaw_common: 30.0 # rad²/s⁴
+qxyz_output: [1.0, 1.0, 1.0] # 前哨站车体系平移加速度噪声方差
+qyaw_output: 0.01 # rad²/s⁴
+q_r: 0.0000001
+q_h: 0.0000001
+q_wpr: 0.01 # rad²/s，roll/pitch 随机游走
+r_sigma_angle: 0.1 # rad
+r_sigma_px_by_length_ratio: 0.2
+r_sigma_length_by_length_ratio: 0.3
+single_lightbar_update_enabled: false
+uvl_independent_factor_nis_gate: 13.28 # 四维 UVL 因子卡方 99% 门限；仅门控独立灯条
+single_lightbar_length_ratio_gate: 0.2 # 相对预测灯条长度的误差比例
+single_lightbar_angle_gate_rad: 0.2 # rad
+single_lightbar_position_ratio_gate: 5.0 # 两端点误差和 / 预测灯条长度
+measurement_bearing_variance: 0.004 # rad²
+measurement_elevation_variance: 0.004 # rad²
+measurement_distance_variance_slope: 1.0 # 距离方差对数项系数，单位 m²
+measurement_distance_variance_offset: 1.0 # m²
+measurement_armor_yaw_variance_slope: 0.005 # 距离对数项系数，单位 rad²
+measurement_armor_yaw_variance_offset: 0.09 # rad²
+measurement_armor_tilt_variance: 0.09 # rad²，装甲板 roll/pitch 观测方差
+distance_update_r_scale: 1.0
+yaw_update_sigma_deg: 0.0 # 0 表示保持配置的基准 yaw 方差
+tracker_max_prediction_gap: 0.15 # s，需高于 0.1 s 告警阈值；间隔超过 150 ms 才重建目标
+
+#####-----aimer参数-----#####
+yaw_offset: -1 # degree -2.5
+pitch_offset: -1.3  # degree 2
+comming_angle: 60 # degree
+leaving_angle: 20 # degree
+left_yaw_offset: -1
+right_yaw_offset: -0.6
+decision_speed: 10 # rad/s
+aim_lateral_velocity_tau_ms: 100 # ms；仅平滑瞄准预测的横向速度，0 为关闭
+high_speed_delay_time: 0.026 # 旧版固定延迟项；移植后的 Aimer 按帧时间戳预测，不再读取
+low_speed_delay_time: 0.010 # 旧版固定延迟项；移植后的 Aimer 按帧时间戳预测，不再读取
+
+#####-----Planner参数-----#####
+# 复用 SRM real_auto_aim.yaml 的响应延迟估计；换板预览提前量仍关闭。
+ballistic_resistance: 0.092 # 1/m，水平二次阻力 dv/dt=-k·v²；0 退回真空模型
+ballistic_gravity: 9.7833 # m/s²
+aim_bullet_speed_mps: 22.0 # m/s；当前下位机弹速反馈异常，瞄准与规划暂用配置值
+fire_thresh: 0.003 # rad，规划参考误差与 TX 偏差上限
+planner_fire_alignment_thresh_rad: 0.005 # rad，当前弹道目标与云台反馈的合成角误差上限
+planner_tx_follow_rate_deg_s: 35 # 普通跟踪阶段异常恢复限速；切板 MPC 不限制角速度
+planner_switch_preview_tx_enabled: true # 两帧确认后由 TX MPC 跟踪 Planner 统一时间轴预览；按当前板 TX 偏差门控开火
+planner_tx_max_yaw_acc_rad_s2: 50 # 实际发送角的加速度上限，与主 Planner 的 max_yaw_acc 独立
+planner_max_iter: 60 # TinyMPC 每帧最大迭代次数
+planner_tx_mpc_rho: 1.0 # TX MPC ADMM 惩罚参数；独立于主 Planner solver
+planner_gimbal_response_delay_ms: 17 # ms；当前回放 TX/RX 有效对齐中位数，先作为基准
+planner_preview_max_advance_deg: 0 # deg，0 表示关闭换板提前过渡
+planner_preview_advance_rate_deg_s: 0 # deg/s，提前过渡的最大变化率
+max_yaw_acc: 50 # rad/s²；主 Planner yaw 约束，不控制最终 TX 换板过渡
+planner_switch_settle_tolerance_deg: 0.4 # deg；仅原版 Planner 入口的切板追赶恢复条件
+Q_yaw: [9e6, 0]
+R_yaw: [1]
+max_pitch_acc: 100 # rad/s²
+Q_pitch: [9e6, 0]
+R_pitch: [1]
+
+#####-----shooter参数-----#####
+first_tolerance: 5 # 近距离射击容差，degree
+second_tolerance: 2 # 远距离射击容差，degree
+judge_distance: 3 #距离判断阈值
+max_shoot_distance: 5 #目标水平距离超过该值(m)则禁止开火
+auto_fire: false # 兼容其他旧入口；两个哨兵入口使用命令行 --enable-fire
+
+#####-----decider参数-----#####
+mode: 1
+
+# 本次实机标定：图像尺寸 1440x1080，21 个样本，内参重投影 RMS 0.2201 px。
+# 手眼标定 pose_frame=gimbal；旋转矩阵按行排列，平移单位为 m。
+#####-----工业相机标定参数-----#####
+R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+
+camera_matrix: [1778.0218643966077, 0, 734.00259534197028, 0, 1778.2766016016676, 533.65688444412251, 0, 0, 1]
+distort_coeffs: [-0.076498609359205688, 0.12862494597455235, -0.00094951277147407127, -0.0001867993058110988, 0]
+pnp_lightbar_length: 0.056 # m，沿用原 Solver 的 56 mm 有效灯条长度
+# IPPE 先硬筛几何/重投影，再把车体直立先验与 SO(3) 预测距离合成评分，并用上一分支迟滞。
+pnp_physical_branch_selection_enabled: true
+pnp_reprojection_max_px: 1.0 # 四角平均重投影误差上限，px
+pnp_gravity_sigma_deg: 15.0 # 重力软先验标准差，度；倾斜代价=(tilt/sigma)^2
+pnp_gravity_weight: 1.0 # 重力先验权重；越大越偏向车体直立的候选
+pnp_rotation_sigma_deg: 20.0 # SO(3) 测地距离评分尺度，度
+pnp_branch_hysteresis_cost: 0.05 # 无量纲迟滞带；上一分支代价进入该范围时保持
+
+R_camera2gimbal: [0.0065849518848245742, 0.037115054746220011, 0.99928930301553598, -0.99993886587309844, 0.0091212003362794846, 0.0062504576511533474, -0.0088827318487916043, -0.999269371298661, 0.037172848415256143]
+t_camera2gimbal: [0.14692931157414649, 0.001445401520737963, 0.054916484695655]

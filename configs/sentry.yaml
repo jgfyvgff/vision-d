@@ -4,6 +4,8 @@ enemy_color: "blue"
 
 #####-----神经网络参数-----#####
 yolo_name: yolov8
+infer_workers: 2 # 默认双推理通道
+infer_mode: throughput # 多通道吞吐模式，命令行参数可覆盖
 classify_model: assets/tiny_resnet.onnx
 yolo11_model_path: assets/yolo11.xml
 yolov8_model_path: assets/yolov8.xml
@@ -37,7 +39,7 @@ cameras:
   - role: front
     type: hikrobot
     vid_pid: "2bdf:0001"
-    exposure_ms: 5
+    exposure_ms: 2
     gain: 16.9
     frame_rate_fps: 150 # 帧/秒
     yaw_offset_deg: 0
@@ -81,7 +83,12 @@ min_confidence: 0.8
 
 #####-----USB云台通信参数-----#####
 com_port: "/dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_206C327D4232-if00"
-gimbal_command_enabled: false # 仅接收下位机状态，不发送云台或发射指令
+# 周期下发配置：115200 波特率，主机每 1 ms 发送一次最新命令（不积压历史帧）。
+gimbal_baudrate: 115200
+gimbal_command_tx_hz: 1000
+gimbal_command_timeout_ms: 50 # 视觉命令超时后保留角度但强制清除开火位
+# 串口偏移用于修正原始反馈姿态查询时刻；负值使查询时刻提前，单位 us。
+serial_send_to_image_microseconds: -3750
 #####-----tracker参数-----#####
 min_detect_count: 5
 max_temp_lost_count: 25
@@ -133,6 +140,8 @@ single_lightbar_update_enabled: true
 single_lightbar_length_ratio_gate: 0.2 # 相对预测灯条长度的误差比例
 single_lightbar_angle_gate_rad: 0.2 # rad
 single_lightbar_position_ratio_gate: 5.0 # 两端点误差和 / 预测灯条长度
+single_lightbar_duplicate_endpoint_gate_px: 5.0 # 与整板灯条端点平均误差上限，px
+single_lightbar_duplicate_min_length_ratio: 0.70 # 短灯条长度 / 长灯条长度下限
 measurement_bearing_variance: 0.004 # rad²
 measurement_elevation_variance: 0.004 # rad²
 measurement_distance_variance_slope: 1.0 # 距离方差对数项系数，单位 m²
@@ -145,8 +154,8 @@ yaw_update_sigma_deg: 0.0 # 0 表示保持配置的基准 yaw 方差
 tracker_max_prediction_gap: 0.15 # s，需高于 0.1 s 告警阈值；间隔超过 150 ms 才重建目标
 
 #####-----aimer参数-----#####
-yaw_offset: -0.8 # degree -2.5
-pitch_offset: -1  # degree 2
+yaw_offset: -1 # degree -2.5
+pitch_offset: -1.3  # degree 2
 comming_angle: 60 # degree
 leaving_angle: 20 # degree
 left_yaw_offset: -1
@@ -161,7 +170,7 @@ ballistic_resistance: 0.092 # 1/m，水平二次阻力 dv/dt=-k·v²；0 退回�
 ballistic_gravity: 9.7833 # m/s²
 fire_thresh: 0.003 # rad，反馈/参考合成误差上限
 planner_max_iter: 30 # TinyMPC 每帧最大迭代次数
-planner_gimbal_response_delay_ms: 0 # ms，实测后再设置
+planner_gimbal_response_delay_ms: 17 # ms；当前回放 TX/RX 有效对齐中位数，先作为基准
 planner_preview_max_advance_deg: 0 # deg，0 表示关闭换板提前过渡
 planner_preview_advance_rate_deg_s: 0 # deg/s，提前过渡的最大变化率
 max_yaw_acc: 50 # rad/s²
@@ -176,7 +185,7 @@ first_tolerance: 5 # 近距离射击容差，degree
 second_tolerance: 2 # 远距离射击容差，degree
 judge_distance: 3 #距离判断阈值
 max_shoot_distance: 5 #目标水平距离超过该值(m)则禁止开火
-auto_fire: false # 是否由自瞄控制射击
+auto_fire: false # 兼容其他旧入口；两个哨兵入口使用命令行 --enable-fire
 
 #####-----decider参数-----#####
 mode: 1
