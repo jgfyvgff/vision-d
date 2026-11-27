@@ -42,7 +42,8 @@ private:
   std::thread capture_thread_;
   std::atomic<bool> capturing_;
   std::atomic<bool> capture_quit_;
-  tools::ThreadSafeQueue<CameraData> queue_;
+  // 算法线程背压时保留最近一帧，避免恢复读取后继续处理排队的旧图像。
+  tools::ThreadSafeQueue<CameraData, true> queue_;
 
   int vid_, pid_;
 

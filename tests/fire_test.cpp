@@ -33,22 +33,24 @@ int main(int argc, char * argv[])
   io::Gimbal gimbal(config_path);
   io::VisionToGimbal plan;
   auto last_t = std::chrono::steady_clock::now();
-  plan.yaw = 0;
-  plan.yaw_vel = 0;
-  plan.yaw_acc = 0;
-  plan.pitch = 0;
-  plan.pitch_vel = 0;
-  plan.pitch_acc = 0;
+  plan.yaw_rad = 0;
+  plan.yaw_vel_rad_s = 0;
+  plan.yaw_acc_rad_s2 = 0;
+  plan.pitch_rad = 0;
+  plan.pitch_vel_rad_s = 0;
+  plan.pitch_acc_rad_s2 = 0;
 
   while (!exiter.exit()) {
     auto now = std::chrono::steady_clock::now();
     auto gs = gimbal.state();
+    plan.control = true;
     if (tools::delta_time(now, last_t) > 1.600) {
-      plan.mode = 1;  // 开火
+      plan.fire = true;
       tools::logger()->debug("fire!");
       last_t = now;
-    } else
-      plan.mode = 0;
+    } else {
+      plan.fire = false;
+    }
 
     gimbal.send(plan);
 
@@ -56,7 +58,7 @@ int main(int argc, char * argv[])
 
     nlohmann::json data;
 
-    data["shoot"] = plan.mode == 1 ? 1 : 0;
+    data["shoot"] = plan.fire ? 1 : 0;
 
     plotter.plot(data);
 
