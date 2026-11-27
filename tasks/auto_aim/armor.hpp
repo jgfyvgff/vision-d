@@ -2,6 +2,7 @@
 #define AUTO_AIM__ARMOR_HPP
 
 #include <Eigen/Dense>
+#include <Eigen/Geometry>
 #include <opencv2/opencv.hpp>
 #include <string>
 #include <vector>
@@ -36,6 +37,14 @@ enum ArmorName
   base,
   not_armor
 };
+// 车体到装甲板的固定安装俯仰；角度相对车体系，不能当作世界系姿态门限。
+inline Eigen::Matrix3d armor_mount_rotation(ArmorName name)
+{
+    const double pitch_deg = name == ArmorName::outpost ? -15.0 : 15.0;
+    return Eigen::AngleAxisd(pitch_deg * CV_PI / 180.0, Eigen::Vector3d::UnitY())
+        .toRotationMatrix();
+}
+
 const std::vector<std::string> ARMOR_NAMES = {"one",    "two",     "three", "four",     "five",
                                               "sentry", "outpost", "base",  "not_armor"};
 
@@ -105,6 +114,12 @@ struct Armor
   Eigen::Vector3d ypd_in_world;   // 球坐标系
 
   double yaw_raw;  // rad
+  // PnP 分支诊断；-1 表示本帧未通过物理选择器选择分支。
+  int pnp_branch_index = -1;
+  double pnp_car_tilt_deg = -1.0;
+  double pnp_score_margin = -1.0;
+  // 保存所选 IPPE 候选的原始世界系姿态，供按模型板号进行跨帧迟滞。
+  Eigen::Matrix3d pnp_rotation_world = Eigen::Matrix3d::Identity();
 
   Armor(const Lightbar & left, const Lightbar & right);
   Armor(

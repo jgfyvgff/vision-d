@@ -9,6 +9,7 @@
 #include <list>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "armor.hpp"
@@ -143,10 +144,35 @@ struct AssociationDebug
   std::vector<AssociationUpdateDebug> update_trace;
 };
 
+// 一帧 UVL 诊断：before 是已预测、尚未更新的整车状态；无观测时 after 与 before 相同。
+struct UVLFrameTrace
+{
+  bool prediction_valid = false;
+  std::uint64_t target_generation = 0;
+  bool update_attempted = false;
+  bool update_accepted = false;
+  int full_armor_factor_count = 0;
+  int eligible_lightbar_count = 0;
+  int duplicate_lightbar_count = 0;
+  int independent_factor_count = 0;
+  std::array<double, 13> state_before{};
+  std::array<double, 13> state_after{};
+  // 保存与 state_before 同一时刻的先验协方差，供离线逐因子反事实回放。
+  std::array<std::array<double, 13>, 13> covariance_before{};
+  std::vector<UVLFactorTrace> factors;
+  // 记录实际送入滤波器的像素端点，便于检查两套检测器是否命中同一物理灯条。
+  std::vector<UVLBarObservation> observed_bars;
+  std::string reject_reason;
+};
+
 class Tracker
 {
 public:
   Tracker(const std::string & config_path, Solver & solver);
+
+  // 仅在逐帧 JSONL 或 PlotJuggler 调试时计算额外的因子 NIS，不改变关联或滤波结果。
+  void set_uvl_jsonl_diagnostics_enabled(bool enabled);
+  const UVLFrameTrace & uvl_frame_trace() const;
 
   // 仅供离线对照调整 EKF 更新距离方差；默认 1.0，不读取生产 YAML。
   void set_distance_update_r_scale(double scale);
@@ -257,6 +283,9 @@ private:
     double distance_quality_floor_m_ = 0.0;
   double yaw_update_sigma_deg_ = 0.0;
   double association_image_corner_rms_max_px_ = 0.0;
+  // 同车双板建轨仅在对应 YAML 开启；RMS 门限单位为原图像素。
+  bool standard_joint_bootstrap_enabled_ = false;
+  double standard_joint_bootstrap_corner_rms_max_px_ = 50.0;
   bool association_physical_feasible_gate_ = false;
   bool association_gate_passed_filter_ = false;
     bool association_corner_rms_ranking_ = false;
@@ -283,13 +312,21 @@ private:
   double uvl_sigma_px_by_length_ratio_ = 0.2;
   double uvl_sigma_length_by_length_ratio_ = 0.3;
   bool single_lightbar_update_enabled_ = true;
+  // 独立灯条四维 UVL 因子的更新前 NIS 门限；0 表示关闭。
+  double uvl_independent_factor_nis_gate_ = 0.0;
   double lightbar_match_length_ratio_gate_ = 0.2;
   double lightbar_match_angle_gate_rad_ = 0.2;
   double lightbar_match_position_ratio_gate_ = 5.0;
+  // 像素端点与整板因子重合时剔除，防止同一图像证据被当成独立观测。
+  double lightbar_duplicate_endpoint_gate_px_ = 5.0;
+  double lightbar_duplicate_min_length_ratio_ = 0.70;
   // 最大可信预测间隔，单位为 s；短时抖动由 EKF 使用真实 dt 吸收。
   double max_prediction_gap_;
   std::string state_, pre_state_;
   Target target_;
+  // 只保存被 Tracker 接受的原始 PnP 姿态，按模型板号索引，不依赖 IPPE 候选序号。
+  std::array<std::optional<Eigen::Matrix3d>, 4> pnp_rotation_history_{};
+  std::array<std::optional<Eigen::Matrix3d>, 4> candidate_pnp_rotation_history_{};
   std::chrono::steady_clock::time_point last_timestamp_;
   ArmorPriority omni_target_priority_;
   AssociationDebug association_debug_;
@@ -298,10 +335,15 @@ private:
   bool geometry_constraint_active_ = false;
   bool rejected_unknown_geometry_ = false;
   bool observation_accepted_ = false;
+  bool uvl_jsonl_diagnostics_enabled_ = false;
+  UVLFrameTrace uvl_frame_trace_;
   // 每次 set_target 成功后递增，用于区分真实 ID 跳变和 Tracker 重初始化。
   std::uint64_t target_generation_ = 0;
   // set_target 的首帧只初始化状态；仅累计其后的成功关联更新。
   int successful_capture_updates_ = 0;
+  // 单板起步后保留双板重判资格；只统计真正出现两块同类板的尝试次数。
+  bool joint_bootstrap_confirmed_ = false;
+  int joint_bootstrap_attempts_ = 0;
   // 只保留一个独立候选整车；主目标进入短时丢失后，候选达到连续观测门限才接管。
   bool candidate_valid_ = false;
   Target candidate_target_;
@@ -317,6 +359,9 @@ private:
 
   void state_machine(bool found);
   void configure_observation_model(Target & target) const;
+  // 枚举首板 IPPE 双解与邻板 ID，返回通过联合像素拟合的整车状态和首板姿态。
+  std::optional<std::pair<Target, Armor>> build_joint_standard_target(
+    const std::list<Armor> & armors, std::chrono::steady_clock::time_point t) const;
 
   void update_candidate_target(
     std::list<Armor> & armors, std::chrono::steady_clock::time_point t,

@@ -24,6 +24,22 @@ struct UVLBarObservation
   cv::Point2f bottom;
   int armor_id = -1;
   bool is_left = true;
+  // 标记独立灯条来源；通过可选 NIS 门控后仍使用与整板相同的测量噪声。
+  bool independent = false;
+};
+
+// 单根 UVL 因子的更新前创新与 NIS，并记录门控和实际更新结果。
+struct UVLFactorTrace
+{
+  int armor_id = -1;
+  bool is_left = true;
+  bool independent = false;
+  bool valid = false;
+  bool rejected_by_nis_gate = false;
+  bool contributed_to_accepted_update = false;
+  std::array<double, 4> innovation{};
+  double nis = 0.0;
+  std::string reject_reason;
 };
 
 
@@ -56,6 +72,8 @@ struct TargetUpdateTrace
   std::array<double, 3> center_before{};
   std::array<double, 3> center_after_attempt{};
   std::array<double, 3> center_after_commit{};
+  std::vector<UVLFactorTrace> uvl_factors;
+  std::string reject_reason;
 };
 
 class Target
@@ -76,6 +94,10 @@ public:
     const Armor & armor, std::chrono::steady_clock::time_point t, double radius, int armor_num,
     Eigen::VectorXd P0_dig);
   Target(double x, double vyaw, double radius, double h);
+  // 用已记录的 13 维 Tracker 状态构造离线预测目标；协方差置零，不参与观测更新。
+  static Target from_prediction_state(
+    const Eigen::VectorXd & state, ArmorName name, int armor_num,
+    std::chrono::steady_clock::time_point timestamp);
 
   void predict(std::chrono::steady_clock::time_point t);
   void predict(double dt);
@@ -118,7 +140,9 @@ public:
     const std::vector<UVLBarObservation> & observations,
     const Solver & solver, int iteration_num,
     std::optional<double> max_abs_angular_velocity = std::nullopt,
-    TargetUpdateTrace * update_trace = nullptr);
+    TargetUpdateTrace * update_trace = nullptr,
+    // NIS 门限为四维卡方量；0 表示关闭，仅用于独立灯条因子。
+    double independent_factor_nis_gate = 0.0);
 
   // 对机械尺寸已知的车辆持续约束两组装甲半径。variance 的单位为 m²；
   // 该约束会清除几何量与运动状态的错误互协方差，避免不可观测半径退化。
@@ -149,8 +173,13 @@ public:
   void set_measurement_armor_tilt_variance(double variance);
 
   Eigen::VectorXd ekf_x() const;
+  // 仅生成瞄准与规划使用的速度副本；不修改 Tracker 后验状态或协方差。
+  // vx/vy 单位为 m/s，必须为有限值。
+  Target with_prediction_planar_velocity(double vx, double vy) const;
   const tools::ExtendedKalmanFilter & ekf() const;
   std::vector<Eigen::Vector4d> armor_xyza_list() const;
+  // 返回当前预测状态下指定板号的完整世界姿态；非法板号抛出异常。
+  Eigen::Matrix3d armor_rotation_matrix(int id) const;
 
   bool diverged() const;
 

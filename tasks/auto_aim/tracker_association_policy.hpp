@@ -33,10 +33,12 @@ struct AssociationQuadGeometryError
     int min_corner_point_permutation = -1;
 };
 
-// 只允许角点循环移位和反向绕序，保持四边形的邻接关系，避免下标不同造成误配。
+// 默认允许角点循环移位和反向绕序；UVL 关联必须保持检测器角点顺序，
+// 否则换序后的低图像代价可能优先选中一个与固定灯条点序不符的装甲板。
 inline AssociationQuadGeometryError association_quad_geometry_error(
   const std::array<AssociationPoint2d, 4> & observed,
-  const std::array<AssociationPoint2d, 4> & predicted)
+  const std::array<AssociationPoint2d, 4> & predicted,
+  bool ordered_corners = false)
 {
   AssociationQuadGeometryError best;
   double min_x = observed[0].x, max_x = observed[0].x;
@@ -60,6 +62,7 @@ inline AssociationQuadGeometryError association_quad_geometry_error(
   constexpr double half_pi = 1.57079632679489661923;
   for (int reversed = 0; reversed < 2; ++reversed) {
     for (int shift = 0; shift < 4; ++shift) {
+      if (ordered_corners && (reversed != 0 || shift != 0)) continue;
       double squared_corner_error = 0.0, angle_error = 0.0, side_error = 0.0;
       bool valid = true;
       for (int i = 0; i < 4; ++i) {

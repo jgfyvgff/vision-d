@@ -11,9 +11,14 @@
 
 namespace auto_aim
 {
-// 平面装甲板 IPPE 可能返回多个姿态候选；此结构只用于诊断候选分支。
+// 平面装甲板 IPPE 可能返回多个姿态候选；Tracker 可用多板几何判别初始分支。
 struct PnpCandidateDebug
 {
+  int branch_index = -1;
+  bool physically_valid = false;
+  bool reprojection_gate_passed = false;
+  double car_tilt_rad = 0.0;
+  double gravity_cost = 0.0;
   double yaw_in_world = 0.0;
   double reprojection_error = 0.0;  // 四个角点平均像素误差
   Eigen::Vector3d xyz_in_camera = Eigen::Vector3d::Zero();  // solvePnP 的相机系 tvec，单位 m
@@ -34,14 +39,18 @@ public:
   // 串口反馈已经是云台到世界系的姿态；此入口不再应用 IMU 安装轴变换。
   void set_gimbal_to_world(const Eigen::Quaterniond & q);
 
-  // predicted_armor 为空时保持初始化行为；非空时使用预测装甲板 yaw
-  // 在 IPPE 多个平面姿态中选择连续分支。该参数只读，不转移所有权。
-  void solve(
+  // 几何和重投影硬筛后，以重力软先验和 SO(3) 运动连续性评分，并用上一分支迟滞。
+  bool solve(
     Armor & armor,
-    std::optional<Eigen::Vector4d> predicted_armor = std::nullopt) const;
+    std::optional<Eigen::Vector4d> predicted_armor = std::nullopt,
+    std::optional<Eigen::Matrix3d> predicted_rotation = std::nullopt,
+    std::optional<Eigen::Matrix3d> previous_pnp_rotation = std::nullopt) const;
 
   // 返回当前角点对应的全部 IPPE 候选，不改变 Armor 和 Tracker 状态。
   std::vector<PnpCandidateDebug> pnp_candidates(const Armor & armor) const;
+
+  // 将已求得的 IPPE 分支写回装甲板的世界系和云台系姿态，不重新运行 PnP。
+  void apply_pnp_candidate(Armor & armor, const PnpCandidateDebug & candidate) const;
 
   // 使用原始装甲板四点执行一次 IPPE PnP，并将同一姿态回投影到图像。
   // 该误差用于隔离检测点、装甲板尺寸和 PnP 点序问题。
@@ -75,8 +84,14 @@ private:
   const std::vector<cv::Point3f> & armor_points(ArmorType type) const;
   // yaw 优化相对原始 PnP yaw 的最大允许修正，单位为 rad。
   double max_yaw_optimization_correction_;
-  // 倒装相机下固定俯仰、零滚转的简化模型不适合覆盖 PnP 原始 yaw。
+  // 关闭简化 yaw 优化时保留完整姿态 PnP 结果，避免简化模型覆盖原始姿态。
   bool yaw_optimization_enabled_;
+  bool pnp_physical_branch_selection_enabled_ = false;
+  double pnp_reprojection_max_px_ = 1.0;
+  double pnp_gravity_sigma_rad_ = 15.0 * CV_PI / 180.0;
+  double pnp_gravity_weight_ = 1.0;
+  double pnp_rotation_sigma_rad_ = 20.0 * CV_PI / 180.0;
+  double pnp_branch_hysteresis_cost_ = 0.05;
 
   // 有预测姿态时，优化结果不能破坏与预测 yaw 的连续性。
   void optimize_yaw(

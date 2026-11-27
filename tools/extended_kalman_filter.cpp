@@ -54,6 +54,8 @@ ExtendedKalmanFilter::ExtendedKalmanFilter(
   data["residual_observation_2"] = 0.0;
   data["residual_observation_3"] = 0.0;
   data["nis"] = 0.0;
+  data["nis_prior_joint"] = 0.0;
+  data["nis_prior_joint_fail"] = 0.0;
   data["nees"] = 0.0;
   data["nis_fail"] = 0.0;
   data["nees_fail"] = 0.0;
@@ -195,6 +197,7 @@ Eigen::VectorXd ExtendedKalmanFilter::update_iterated_multi(
   Eigen::MatrixXd K = Eigen::MatrixXd::Zero(x_prior.size(), total_measurement_size);
   Eigen::MatrixXd S;
   Eigen::LDLT<Eigen::MatrixXd> ldlt;
+  double prior_joint_nis = std::numeric_limits<double>::infinity();
 
   for (int iteration = 0; iteration < iteration_num; ++iteration) {
     const Eigen::VectorXd x_iter = x_add(x_prior, delta_iter);
@@ -221,6 +224,11 @@ Eigen::VectorXd ExtendedKalmanFilter::update_iterated_multi(
     if (ldlt.info() != Eigen::Success) {
       throw std::runtime_error("ESEKF innovation covariance factorization failed");
     }
+    // 首轮线性化点就是更新前状态；后续迭代残差不能作为先验 NIS。
+    if (iteration == 0 && ldlt.isPositive()) {
+      const Eigen::VectorXd weighted = ldlt.solve(residual);
+      if (weighted.allFinite()) prior_joint_nis = residual.dot(weighted);
+    }
     K = P_prior * H.transpose() * ldlt.solve(
       Eigen::MatrixXd::Identity(total_measurement_size, total_measurement_size));
     if (!K.allFinite()) {
@@ -246,6 +254,11 @@ Eigen::VectorXd ExtendedKalmanFilter::update_iterated_multi(
     ? delta_iter.dot(posterior_ldlt.solve(delta_iter))
     : std::numeric_limits<double>::infinity();
   const double nis_threshold = chi_square_95_threshold(total_measurement_size);
+  data["nis_prior_joint"] = prior_joint_nis;
+  data["nis_prior_joint_fail"] =
+    !std::isfinite(prior_joint_nis) || prior_joint_nis < 0.0 ||
+      prior_joint_nis > nis_threshold
+    ? 1.0 : 0.0;
   const bool nis_failed = !std::isfinite(nis) || nis > nis_threshold;
   data["nis_fail"] = nis_failed ? 1.0 : 0.0;
   data["nees_fail"] = nees > 0.711 ? 1.0 : 0.0;

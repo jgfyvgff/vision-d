@@ -66,6 +66,32 @@ Solver::Solver(const std::string & config_path)
   yaw_optimization_enabled_ = yaml["yaw_optimization_enabled"].IsDefined()
                                 ? yaml["yaw_optimization_enabled"].as<bool>()
                                 : true;
+  pnp_physical_branch_selection_enabled_ =
+    yaml["pnp_physical_branch_selection_enabled"].IsDefined()
+      ? yaml["pnp_physical_branch_selection_enabled"].as<bool>() : false;
+  if (yaml["pnp_reprojection_max_px"].IsDefined()) {
+    pnp_reprojection_max_px_ = yaml["pnp_reprojection_max_px"].as<double>();
+  }
+  if (yaml["pnp_gravity_sigma_deg"].IsDefined()) {
+    pnp_gravity_sigma_rad_ = yaml["pnp_gravity_sigma_deg"].as<double>() * CV_PI / 180.0;
+  }
+  if (yaml["pnp_gravity_weight"].IsDefined()) {
+    pnp_gravity_weight_ = yaml["pnp_gravity_weight"].as<double>();
+  }
+  if (yaml["pnp_rotation_sigma_deg"].IsDefined()) {
+    pnp_rotation_sigma_rad_ = yaml["pnp_rotation_sigma_deg"].as<double>() * CV_PI / 180.0;
+  }
+  if (yaml["pnp_branch_hysteresis_cost"].IsDefined()) {
+    pnp_branch_hysteresis_cost_ = yaml["pnp_branch_hysteresis_cost"].as<double>();
+  }
+  if (!std::isfinite(pnp_reprojection_max_px_) || pnp_reprojection_max_px_ <= 0.0 ||
+      !std::isfinite(pnp_gravity_sigma_rad_) || pnp_gravity_sigma_rad_ <= 0.0 ||
+      pnp_gravity_sigma_rad_ > CV_PI || !std::isfinite(pnp_gravity_weight_) ||
+      pnp_gravity_weight_ < 0.0 || !std::isfinite(pnp_rotation_sigma_rad_) ||
+      pnp_rotation_sigma_rad_ <= 0.0 || pnp_rotation_sigma_rad_ > CV_PI ||
+      !std::isfinite(pnp_branch_hysteresis_cost_) || pnp_branch_hysteresis_cost_ < 0.0) {
+    throw std::runtime_error("Invalid PnP physical branch selection configuration");
+  }
   if (
     !std::isinf(max_yaw_optimization_correction_) &&
     (!std::isfinite(max_yaw_optimization_correction_) ||
@@ -155,6 +181,26 @@ std::vector<PnpCandidateDebug> Solver::pnp_candidates(const Armor & armor) const
     reprojection_error /= static_cast<double>(armor.points.size());
 
     PnpCandidateDebug candidate;
+    candidate.branch_index = static_cast<int>(i);
+    // 装甲板局部 -X 是朝外法线；要求朝向相机且四个物点都在镜头前方。
+    candidate.physically_valid = xyz_in_camera.allFinite() &&
+      R_armor2camera.allFinite() && R_armor2camera.col(0).dot(xyz_in_camera) > 0.0;
+    for (const auto & point : object_points) {
+      const Eigen::Vector3d local(point.x, point.y, point.z);
+      candidate.physically_valid = candidate.physically_valid &&
+        (R_armor2camera * local + xyz_in_camera).z() > 0.0;
+    }
+    // 先消去装甲板相对车体的 15 度安装角，并保留竖直方向符号区分物理姿态分支。
+    const Eigen::Matrix3d R_car2world =
+      R_armor2world * armor_mount_rotation(armor.name).transpose();
+    candidate.car_tilt_rad = std::acos(std::clamp(
+      R_car2world.col(2).z(), -1.0, 1.0));
+    candidate.reprojection_gate_passed = std::isfinite(reprojection_error) &&
+      reprojection_error <= pnp_reprojection_max_px_;
+    const double normalized_tilt = candidate.car_tilt_rad / pnp_gravity_sigma_rad_;
+    candidate.gravity_cost = std::isfinite(normalized_tilt)
+      ? pnp_gravity_weight_ * normalized_tilt * normalized_tilt
+      : std::numeric_limits<double>::infinity();
     candidate.yaw_in_world = tools::eulers(R_armor2world, 2, 1, 0)[0];
     candidate.reprojection_error = reprojection_error;
     candidate.xyz_in_camera = xyz_in_camera;
@@ -165,10 +211,108 @@ std::vector<PnpCandidateDebug> Solver::pnp_candidates(const Armor & armor) const
   return candidates;
 }
 
-//solvePnP（获得姿态）
-void Solver::solve(
-  Armor & armor, std::optional<Eigen::Vector4d> predicted_armor) const
+void Solver::apply_pnp_candidate(
+  Armor & armor, const PnpCandidateDebug & candidate) const
 {
+  // 双板建轨要保留选中的完整姿态，重新调用单板 solvePnP 会再次选回最低误差分支。
+  armor.xyz_in_world = candidate.xyz_in_world;
+  armor.xyz_in_gimbal = R_gimbal2world_.transpose() * candidate.xyz_in_world;
+  armor.ypr_in_world = tools::eulers(candidate.R_armor2world, 2, 1, 0);
+  armor.ypr_in_gimbal = tools::eulers(
+    R_gimbal2world_.transpose() * candidate.R_armor2world, 2, 1, 0);
+  armor.ypd_in_world = tools::xyz2ypd(candidate.xyz_in_world);
+  armor.yaw_raw = armor.ypr_in_world[0];
+  armor.pnp_branch_index = candidate.branch_index;
+  armor.pnp_car_tilt_deg = candidate.car_tilt_rad * 180.0 / CV_PI;
+  armor.pnp_rotation_world = candidate.R_armor2world;
+}
+
+//solvePnP（获得姿态）
+bool Solver::solve(
+  Armor & armor, std::optional<Eigen::Vector4d> predicted_armor,
+  std::optional<Eigen::Matrix3d> predicted_rotation,
+  std::optional<Eigen::Matrix3d> previous_pnp_rotation) const
+{
+  armor.pnp_branch_index = -1;
+  armor.pnp_car_tilt_deg = -1.0;
+  armor.pnp_score_margin = -1.0;
+  armor.pnp_rotation_world.setIdentity();
+  if (pnp_physical_branch_selection_enabled_) {
+    if (armor.points.size() != 4) return false;
+    const auto candidates = pnp_candidates(armor);
+    std::vector<std::size_t> eligible;
+    eligible.reserve(candidates.size());
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+      const auto & candidate = candidates[i];
+      // 只硬拒绝几何或重投影无效的解；重力偏差进入评分，不再因固定倾角被拒绝。
+      if (candidate.physically_valid && candidate.reprojection_gate_passed &&
+          std::isfinite(candidate.gravity_cost) && candidate.R_armor2world.allFinite()) {
+        eligible.push_back(i);
+      }
+    }
+    if (eligible.empty()) return false;
+
+    const auto rotation_distance = [](
+      const Eigen::Matrix3d & lhs, const Eigen::Matrix3d & rhs) {
+        return Eigen::AngleAxisd(lhs.transpose() * rhs).angle();
+      };
+    const bool has_prediction = predicted_rotation && predicted_rotation->allFinite();
+    const bool has_previous = previous_pnp_rotation && previous_pnp_rotation->allFinite();
+    const auto selection_cost = [&](std::size_t index) {
+      const auto & candidate = candidates[index];
+      double motion_or_geometry_cost = 0.0;
+      if (has_prediction) {
+        const double normalized_distance =
+          rotation_distance(*predicted_rotation, candidate.R_armor2world) /
+          pnp_rotation_sigma_rad_;
+        motion_or_geometry_cost = normalized_distance * normalized_distance;
+      } else if (has_previous) {
+        const double normalized_distance =
+          rotation_distance(*previous_pnp_rotation, candidate.R_armor2world) /
+          pnp_rotation_sigma_rad_;
+        motion_or_geometry_cost = normalized_distance * normalized_distance;
+      } else {
+        const double normalized_error =
+          candidate.reprojection_error / pnp_reprojection_max_px_;
+        motion_or_geometry_cost = normalized_error * normalized_error;
+      }
+      return candidate.gravity_cost + motion_or_geometry_cost;
+    };
+    const auto best_it = std::min_element(eligible.begin(), eligible.end(),
+      [&](std::size_t lhs, std::size_t rhs) {
+        return selection_cost(lhs) < selection_cost(rhs);
+      });
+    std::size_t selected_index = *best_it;
+    const double best_cost = selection_cost(selected_index);
+
+    // 预测姿态是主判据；上次已接受姿态只在预测距离差进入迟滞带时稳定候选身份。
+    if (has_prediction && has_previous) {
+      const auto previous_it = std::min_element(eligible.begin(), eligible.end(),
+        [&](std::size_t lhs, std::size_t rhs) {
+          return rotation_distance(*previous_pnp_rotation, candidates[lhs].R_armor2world) <
+                 rotation_distance(*previous_pnp_rotation, candidates[rhs].R_armor2world);
+        });
+      if (selection_cost(*previous_it) <= best_cost + pnp_branch_hysteresis_cost_) {
+        selected_index = *previous_it;
+      }
+    }
+    std::vector<double> costs;
+    costs.reserve(eligible.size());
+    for (const auto index : eligible) costs.push_back(selection_cost(index));
+    std::sort(costs.begin(), costs.end());
+    if (costs.size() > 1) armor.pnp_score_margin = costs[1] - costs[0];
+
+    apply_pnp_candidate(armor, candidates[selected_index]);
+    const bool is_balance = armor.type == ArmorType::big &&
+      (armor.name == ArmorName::three || armor.name == ArmorName::four ||
+       armor.name == ArmorName::five);
+    if (yaw_optimization_enabled_ && !is_balance) {
+      const auto reference_yaw = predicted_armor
+        ? std::optional<double>((*predicted_armor)[3]) : std::nullopt;
+      optimize_yaw(armor, reference_yaw);
+    }
+    return true;
+  }
   const auto & object_points = armor_points(armor.type);
 
   cv::Mat rvec, tvec;
@@ -231,6 +375,7 @@ void Solver::solve(
   Eigen::Matrix3d R_armor2world = R_gimbal2world_ * R_armor2gimbal;
   armor.ypr_in_gimbal = tools::eulers(R_armor2gimbal, 2, 1, 0);//将旋转矩阵转换为欧拉角
   armor.ypr_in_world = tools::eulers(R_armor2world, 2, 1, 0);//将旋转矩阵转换为欧拉角
+  armor.pnp_rotation_world = R_armor2world;
 
   armor.ypd_in_world = tools::xyz2ypd(armor.xyz_in_world);//转换为平面坐标系下的yaw、pitch、distance
 
@@ -238,17 +383,18 @@ void Solver::solve(
   auto is_balance = (armor.type == ArmorType::big) &&
                     (armor.name == ArmorName::three || armor.name == ArmorName::four ||
                      armor.name == ArmorName::five);//判断是否为平衡步兵
-  if (is_balance) return;
+  if (is_balance) return true;
 
   if (!yaw_optimization_enabled_) {
-    // PnP 已用完整姿态拟合角点；不要再用零滚转的简化模型改写倒装相机的 yaw。
+    // PnP 已用完整姿态拟合角点；不要再用零滚转的简化模型覆盖原始姿态。
     armor.yaw_raw = armor.ypr_in_world[0];
-    return;
+    return true;
   }
 
   const auto reference_yaw =
     predicted_armor ? std::optional<double>((*predicted_armor)[3]) : std::nullopt;
   optimize_yaw(armor, reference_yaw);
+  return true;
 }
 
 std::vector<cv::Point2f> Solver::reproject_pnp(const Armor & armor) const

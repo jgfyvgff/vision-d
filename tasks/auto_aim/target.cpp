@@ -57,13 +57,6 @@ Eigen::Matrix3d rotation_from_ypr(const Eigen::Vector3d & ypr)
           Eigen::AngleAxisd(ypr[2], Eigen::Vector3d::UnitX())).toRotationMatrix();
 }
 
-Eigen::Matrix3d armor_mount_rotation(auto_aim::ArmorName name)
-{
-  const double pitch = name == auto_aim::ArmorName::outpost ? -15.0 : 15.0;
-  return Eigen::AngleAxisd(pitch * CV_PI / 180.0, Eigen::Vector3d::UnitY())
-    .toRotationMatrix();
-}
-
 Eigen::Vector4d points_to_uvl(const cv::Point2f & top, const cv::Point2f & bottom)
 {
   const Eigen::Vector2d delta(top.x - bottom.x, top.y - bottom.y);
@@ -209,6 +202,38 @@ Target::Target(double x, double vyaw, double radius, double h) : armor_num_(4)
   };
 
   ekf_ = tools::ExtendedKalmanFilter(x0, P0, x_add);  //初始化滤波器（预测量、预测量协方差）
+}
+
+Target Target::from_prediction_state(
+  const Eigen::VectorXd & state, ArmorName target_name, int armor_num,
+  std::chrono::steady_clock::time_point timestamp)
+{
+  if (state.size() != kStateSize || !state.allFinite() ||
+      armor_num < 2 || armor_num > 4) {
+    throw std::invalid_argument("Invalid replay target state");
+  }
+
+  Target target;
+  target.name = target_name;
+  target.armor_type = ArmorType::small;
+  target.priority = ArmorPriority::first;
+  target.jumped = false;
+  target.last_id = 0;
+  target.armor_num_ = armor_num;
+  target.switch_count_ = 0;
+  target.update_count_ = 0;
+  target.is_switch_ = false;
+  target.is_converged_ = false;
+  target.isinit = true;
+  target.t_ = timestamp;
+
+  const Eigen::MatrixXd covariance =
+    Eigen::MatrixXd::Zero(kStateSize, kStateSize);
+  auto state_add = [](const Eigen::VectorXd & x, const Eigen::VectorXd & dx) {
+    return state_boxplus(x, dx);
+  };
+  target.ekf_ = tools::ExtendedKalmanFilter(state, covariance, state_add);
+  return target;
 }
 
 void Target::predict(std::chrono::steady_clock::time_point t)
@@ -452,7 +477,8 @@ bool Target::update_uvl_bars(
   const std::vector<UVLBarObservation> & observations,
   const Solver & solver, int iteration_num,
   std::optional<double> max_abs_angular_velocity,
-  TargetUpdateTrace * update_trace)
+  TargetUpdateTrace * update_trace,
+  double independent_factor_nis_gate)
 {
   if (update_trace != nullptr) {
     *update_trace = TargetUpdateTrace{};
@@ -461,7 +487,13 @@ bool Target::update_uvl_bars(
     update_trace->center_after_attempt = update_trace->center_before;
     update_trace->center_after_commit = update_trace->center_before;
   }
-  if (observations.empty() || iteration_num < 1) return false;
+  if (observations.empty() || iteration_num < 1) {
+    if (update_trace != nullptr) update_trace->reject_reason = "no_valid_observation";
+    return false;
+  }
+  if (!std::isfinite(independent_factor_nis_gate) || independent_factor_nis_gate < 0.0) {
+    throw std::invalid_argument("Invalid independent UVL factor NIS gate");
+  }
   if (max_abs_angular_velocity &&
       (!std::isfinite(*max_abs_angular_velocity) || *max_abs_angular_velocity <= 0.0)) {
     throw std::invalid_argument("Invalid angular velocity limit");
@@ -470,6 +502,8 @@ bool Target::update_uvl_bars(
   const auto prior_ekf = ekf_;
   std::vector<tools::ErrorStateObservation> factors;
   factors.reserve(observations.size());
+  std::vector<bool> included_factors;
+  included_factors.reserve(observations.size());
   for (const auto & observation : observations) {
     const int id = observation.armor_id;
     const int top_index = observation.is_left ? 0 : 1;
@@ -480,6 +514,7 @@ bool Target::update_uvl_bars(
     if (id < 0 || id >= armor_num_ || !std::isfinite(pixel_length) || pixel_length <= 1e-3 ||
         !std::isfinite(top.x) || !std::isfinite(top.y) ||
         !std::isfinite(bottom.x) || !std::isfinite(bottom.y)) {
+      if (update_trace != nullptr) update_trace->reject_reason = "invalid_observation";
       return false;
     }
 
@@ -523,27 +558,90 @@ bool Target::update_uvl_bars(
         }
         return jacobian;
       };
-    factors.push_back(std::move(factor));
+    UVLFactorTrace factor_trace;
+    factor_trace.armor_id = id;
+    factor_trace.is_left = observation.is_left;
+    factor_trace.independent = observation.independent;
+    const bool needs_nis = update_trace != nullptr ||
+      (observation.independent && independent_factor_nis_gate > 0.0);
+    if (needs_nis) {
+      try {
+        // NIS 固定使用本帧更新前先验和原始 R，门控与日志因此采用同一统计量。
+        const Eigen::VectorXd predicted = factor.predict(prior_ekf.x);
+        const Eigen::VectorXd innovation = factor.residual(predicted, factor.z);
+        const Eigen::MatrixXd H = factor.jacobian(prior_ekf.x);
+        const Eigen::MatrixXd S = H * prior_ekf.P * H.transpose() + factor.R;
+        if (predicted.allFinite() && innovation.allFinite() && H.allFinite() && S.allFinite()) {
+          const Eigen::LDLT<Eigen::MatrixXd> ldlt(S);
+          if (ldlt.info() == Eigen::Success && ldlt.isPositive()) {
+            const double nis = innovation.dot(ldlt.solve(innovation));
+            if (std::isfinite(nis) && nis >= 0.0) {
+              for (Eigen::Index component = 0; component < 4; ++component) {
+                factor_trace.innovation[static_cast<std::size_t>(component)] =
+                  innovation[component];
+              }
+              factor_trace.nis = nis;
+              factor_trace.valid = true;
+            }
+          }
+        }
+      } catch (const std::exception &) {
+        // 投影或雅可比诊断失败时保留因子，不能因门控计算失败静默丢观测。
+      }
+    }
+    const bool rejected_by_nis_gate = observation.independent &&
+      independent_factor_nis_gate > 0.0 && factor_trace.valid &&
+      factor_trace.nis > independent_factor_nis_gate;
+    if (rejected_by_nis_gate) {
+      factor_trace.rejected_by_nis_gate = true;
+      factor_trace.reject_reason = "independent_factor_nis";
+    }
+    if (update_trace != nullptr) update_trace->uvl_factors.push_back(factor_trace);
+    included_factors.push_back(!rejected_by_nis_gate);
+    if (!rejected_by_nis_gate) factors.push_back(std::move(factor));
   }
 
+  if (update_trace != nullptr) update_trace->attempted = true;
+  if (factors.empty()) {
+    if (update_trace != nullptr) {
+      update_trace->reject_reason = "all_factors_rejected_by_nis_gate";
+    }
+    return false;
+  }
   try {
     ekf_.update_iterated_multi(factors, iteration_num);
   } catch (const std::exception &) {
     ekf_ = prior_ekf;
+    if (update_trace != nullptr) update_trace->reject_reason = "filter_exception";
     return false;
   }
   apply_geometry_constraint();
   const bool angular_velocity_limit_exceeded = max_abs_angular_velocity &&
     (!std::isfinite(ekf_.x[kYawRate]) ||
      std::abs(ekf_.x[kYawRate]) > *max_abs_angular_velocity);
-  if (!ekf_.x.allFinite() || !ekf_.P.allFinite() || angular_velocity_limit_exceeded) {
+  const bool geometry_limit_exceeded =
+    !(ekf_.x[8] > 0.05 && ekf_.x[8] < 0.5 &&
+      ekf_.x[8] + ekf_.x[9] > 0.05 && ekf_.x[8] + ekf_.x[9] < 0.5);
+  if (!ekf_.x.allFinite() || !ekf_.P.allFinite() ||
+      angular_velocity_limit_exceeded || geometry_limit_exceeded) {
+    // 拒绝联合 UVL 更新时同时恢复状态与协方差，不能让越界几何污染下一帧。
     ekf_ = prior_ekf;
+    if (update_trace != nullptr) {
+      update_trace->reject_reason = angular_velocity_limit_exceeded
+        ? "angular_velocity_limit"
+        : (geometry_limit_exceeded ? "geometry_limit" : "nonfinite_posterior");
+    }
     return false;
   }
 
   if (update_trace != nullptr) {
     update_trace->attempted = true;
     update_trace->accepted = true;
+    for (std::size_t index = 0; index < update_trace->uvl_factors.size() &&
+         index < included_factors.size(); ++index) {
+      update_trace->uvl_factors[index].contributed_to_accepted_update =
+        included_factors[index];
+    }
     const Eigen::Index residual_count =
       std::min<Eigen::Index>(6, ekf_.last_innovation.size());
     for (Eigen::Index index = 0; index < residual_count; ++index) {
@@ -866,12 +964,29 @@ Target::measurement_noise(const Armor & armor) const
 
 Eigen::VectorXd Target::ekf_x() const { return ekf_.x; }
 
+Target Target::with_prediction_planar_velocity(double vx, double vy) const
+{
+    if (!std::isfinite(vx) || !std::isfinite(vy)) {
+        throw std::invalid_argument("Non-finite aim prediction velocity");
+    }
+    Target copy = *this;
+    copy.ekf_.x[kVcx] = vx;
+    copy.ekf_.x[kVcy] = vy;
+    return copy;
+}
+
 Eigen::Vector3d Target::center_ypr() const
 {
   return tools::eulers(so3_exp(rotation_vector(ekf_.x)), 2, 1, 0);
 }
 
 const tools::ExtendedKalmanFilter & Target::ekf() const { return ekf_; }
+
+Eigen::Matrix3d Target::armor_rotation_matrix(int id) const
+{
+    if (id < 0 || id >= armor_num_) throw std::out_of_range("Invalid armor id");
+    return h_armor_rotation_matrix(ekf_.x, id);
+}
 
 std::vector<Eigen::Vector4d> Target::armor_xyza_list() const
 {

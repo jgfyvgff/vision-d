@@ -145,12 +145,28 @@ void test_uvl_projection_and_noise()
     predicted_armor.head<3>(), car_rotation * plate_mount, seed.type);
   require(projected.size() == 4, "UVL test projection should produce four corners");
 
-  auto_aim::Target single_bar_target(seed, std::chrono::steady_clock::now(), 0.2, 4, covariance);
+  const auto single_bar_time = std::chrono::steady_clock::now();
+  auto_aim::Target single_bar_target(seed, single_bar_time, 0.2, 4, covariance);
+  auto_aim::Target no_trace_target(seed, single_bar_time, 0.2, 4, covariance);
   const std::vector<auto_aim::UVLBarObservation> single_bar_observation{
-    {projected[0], projected[3], 0, true}};
+    {projected[0], projected[3], 0, true, true}};
+  auto_aim::TargetUpdateTrace single_bar_trace;
   require(
-    single_bar_target.update_uvl_bars(single_bar_observation, solver, 5),
+    single_bar_target.update_uvl_bars(
+      single_bar_observation, solver, 5, std::nullopt, &single_bar_trace),
     "one associated lightbar should update an existing target");
+  require(no_trace_target.update_uvl_bars(single_bar_observation, solver, 5),
+    "the same lightbar should also update without diagnostics");
+  require(single_bar_trace.attempted && single_bar_trace.accepted &&
+    single_bar_trace.uvl_factors.size() == 1 &&
+    single_bar_trace.uvl_factors.front().independent &&
+    single_bar_trace.uvl_factors.front().valid &&
+    std::isfinite(single_bar_trace.uvl_factors.front().nis),
+    "single-lightbar trace should contain a valid prior NIS");
+  // 额外的数值雅可比诊断只能读预测先验，不能改变原有滤波后验。
+  require((single_bar_target.ekf().x - no_trace_target.ekf().x).norm() < 1e-12 &&
+    (single_bar_target.ekf().P - no_trace_target.ekf().P).norm() < 1e-12,
+    "diagnostics must not change the state or covariance update");
   const Eigen::MatrixXd & single_bar_noise = single_bar_target.ekf().last_measurement_noise;
   require(single_bar_noise.rows() == 4 && single_bar_noise.cols() == 4,
     "a single lightbar should contribute one four-dimensional UVL factor");
@@ -160,6 +176,50 @@ void test_uvl_projection_and_noise()
   require(
     std::abs(single_bar_noise(1, 1) - std::pow(0.2 * single_bar_length, 2) / 2.0) < 1e-8,
     "single-lightbar pixel variance should scale with observed length");
+
+  const auto gate_test_time = std::chrono::steady_clock::now();
+  // 收紧合成目标先验，确保测试离群像素偏移确实越过 NIS 门限。
+  const Eigen::VectorXd gate_covariance = Eigen::VectorXd::Constant(13, 1e-5);
+  auto_aim::Target mixed_factor_target(seed, gate_test_time, 0.2, 4, gate_covariance);
+  auto_aim::Target full_factor_target(seed, gate_test_time, 0.2, 4, gate_covariance);
+  auto_aim::Target rejected_factor_target(seed, gate_test_time, 0.2, 4, gate_covariance);
+  const auto full_factor = auto_aim::UVLBarObservation{
+    projected[0], projected[3], 0, true, false};
+  const auto independent_outlier = auto_aim::UVLBarObservation{
+    projected[1] + cv::Point2f(300.0F, 0.0F),
+    projected[2] + cv::Point2f(300.0F, 0.0F), 0, false, true};
+  auto_aim::TargetUpdateTrace mixed_factor_trace;
+  require(mixed_factor_target.update_uvl_bars(
+      {full_factor, independent_outlier}, solver, 5, std::nullopt,
+      &mixed_factor_trace, 13.28),
+    "a valid armor factor should still update when an independent outlier is gated");
+  require(full_factor_target.update_uvl_bars(
+      {full_factor}, solver, 5, std::nullopt, nullptr, 13.28),
+    "the valid full-armor factor should update by itself");
+  require(mixed_factor_trace.uvl_factors.size() == 2 &&
+      !mixed_factor_trace.uvl_factors[0].rejected_by_nis_gate &&
+      mixed_factor_trace.uvl_factors[0].contributed_to_accepted_update &&
+      mixed_factor_trace.uvl_factors[1].valid &&
+      mixed_factor_trace.uvl_factors[1].nis > 13.28 &&
+      mixed_factor_trace.uvl_factors[1].rejected_by_nis_gate &&
+      !mixed_factor_trace.uvl_factors[1].contributed_to_accepted_update &&
+      mixed_factor_trace.uvl_factors[1].reject_reason == "independent_factor_nis",
+    "the trace should identify and exclude only the high-NIS independent factor");
+  require((mixed_factor_target.ekf().x - full_factor_target.ekf().x).norm() < 1e-12 &&
+      (mixed_factor_target.ekf().P - full_factor_target.ekf().P).norm() < 1e-12,
+    "gating the independent outlier should match the full-factor-only posterior");
+  const Eigen::VectorXd state_before_all_rejected = rejected_factor_target.ekf().x;
+  const Eigen::MatrixXd covariance_before_all_rejected = rejected_factor_target.ekf().P;
+  auto_aim::TargetUpdateTrace rejected_factor_trace;
+  require(!rejected_factor_target.update_uvl_bars(
+      {independent_outlier}, solver, 5, std::nullopt,
+      &rejected_factor_trace, 13.28),
+    "an update with only a high-NIS independent factor should be rejected");
+  require(rejected_factor_trace.attempted && !rejected_factor_trace.accepted &&
+      rejected_factor_trace.reject_reason == "all_factors_rejected_by_nis_gate" &&
+      (rejected_factor_target.ekf().x - state_before_all_rejected).norm() == 0.0 &&
+      (rejected_factor_target.ekf().P - covariance_before_all_rejected).norm() == 0.0,
+    "rejecting all factors must preserve both predicted state and covariance");
 
   auto_aim::Armor observed(0, 0.9F, cv::Rect(), projected);
   observed.points = projected;

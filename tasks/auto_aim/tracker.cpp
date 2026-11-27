@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <utility>
@@ -93,6 +94,9 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
     : uvl_sigma_length_by_length_ratio_;
   single_lightbar_update_enabled_ = yaml["single_lightbar_update_enabled"].IsDefined()
     ? yaml["single_lightbar_update_enabled"].as<bool>() : single_lightbar_update_enabled_;
+  uvl_independent_factor_nis_gate_ = yaml["uvl_independent_factor_nis_gate"].IsDefined()
+    ? yaml["uvl_independent_factor_nis_gate"].as<double>()
+    : uvl_independent_factor_nis_gate_;
   lightbar_match_length_ratio_gate_ = yaml["single_lightbar_length_ratio_gate"].IsDefined()
     ? yaml["single_lightbar_length_ratio_gate"].as<double>()
     : lightbar_match_length_ratio_gate_;
@@ -102,6 +106,14 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
     yaml["single_lightbar_position_ratio_gate"].IsDefined()
       ? yaml["single_lightbar_position_ratio_gate"].as<double>()
       : lightbar_match_position_ratio_gate_;
+  lightbar_duplicate_endpoint_gate_px_ =
+    yaml["single_lightbar_duplicate_endpoint_gate_px"].IsDefined()
+      ? yaml["single_lightbar_duplicate_endpoint_gate_px"].as<double>()
+      : lightbar_duplicate_endpoint_gate_px_;
+  lightbar_duplicate_min_length_ratio_ =
+    yaml["single_lightbar_duplicate_min_length_ratio"].IsDefined()
+      ? yaml["single_lightbar_duplicate_min_length_ratio"].as<double>()
+      : lightbar_duplicate_min_length_ratio_;
   enemy_color_ = (yaml["enemy_color"].as<std::string>() == "red") ? Color::red : Color::blue;
   min_detect_count_ = yaml["min_detect_count"].as<int>();//连续检测到目标的最小次数
   max_temp_lost_count_ = yaml["max_temp_lost_count"].as<int>();//连续丢失目标的最大次数
@@ -210,6 +222,15 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
     yaml["association_max_mahalanobis_distance"].IsDefined()
       ? yaml["association_max_mahalanobis_distance"].as<double>()
       : 3.2;
+  association_image_corner_rms_max_px_ =
+    yaml["association_image_corner_rms_max_px"].IsDefined()
+      ? yaml["association_image_corner_rms_max_px"].as<double>() : 0.0;
+  standard_joint_bootstrap_enabled_ =
+    yaml["standard_joint_bootstrap_enabled"].IsDefined()
+      ? yaml["standard_joint_bootstrap_enabled"].as<bool>() : false;
+  standard_joint_bootstrap_corner_rms_max_px_ =
+    yaml["standard_joint_bootstrap_corner_rms_max_px"].IsDefined()
+      ? yaml["standard_joint_bootstrap_corner_rms_max_px"].as<double>() : 50.0;
   // 默认 7 帧窗口内同类出现 5 次才改判类别：远距离分类是边缘的（实测同一块装甲板在
   // two / outpost 之间逐帧跳），单帧证据不足以定类别。参数做边界收敛，避免配出
   // "窗口 0 帧"或"要求票数多于窗口"这类永远不成立的条件。
@@ -311,6 +332,10 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
       uvl_sigma_length_by_length_ratio_ <= 0.0) {
     throw std::runtime_error("Invalid UVL/ESEKF noise configuration");
   }
+  if (!std::isfinite(uvl_independent_factor_nis_gate_) ||
+      uvl_independent_factor_nis_gate_ < 0.0) {
+    throw std::runtime_error("Invalid independent UVL factor NIS gate configuration");
+  }
   if (!std::isfinite(lightbar_match_length_ratio_gate_) ||
       lightbar_match_length_ratio_gate_ <= 0.0 || lightbar_match_length_ratio_gate_ >= 1.0 ||
       !std::isfinite(lightbar_match_angle_gate_rad_) ||
@@ -318,6 +343,19 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
       !std::isfinite(lightbar_match_position_ratio_gate_) ||
       lightbar_match_position_ratio_gate_ <= 0.0) {
     throw std::runtime_error("Invalid single lightbar association gate configuration");
+  }
+  if (!std::isfinite(lightbar_duplicate_endpoint_gate_px_) ||
+      lightbar_duplicate_endpoint_gate_px_ <= 0.0 ||
+      !std::isfinite(lightbar_duplicate_min_length_ratio_) ||
+      lightbar_duplicate_min_length_ratio_ <= 0.0 ||
+      lightbar_duplicate_min_length_ratio_ > 1.0) {
+    throw std::runtime_error("Invalid single lightbar duplicate gate configuration");
+  }
+  if (!std::isfinite(association_image_corner_rms_max_px_) ||
+      association_image_corner_rms_max_px_ < 0.0 ||
+      !std::isfinite(standard_joint_bootstrap_corner_rms_max_px_) ||
+      standard_joint_bootstrap_corner_rms_max_px_ <= 0.0) {
+    throw std::runtime_error("Invalid joint bootstrap image gate configuration");
   }
   if (
     standard_max_angular_velocity_ &&
@@ -466,6 +504,13 @@ void Tracker::set_association_update_trace_enabled(bool enabled)
   association_update_trace_enabled_ = enabled;
 }
 
+void Tracker::set_uvl_jsonl_diagnostics_enabled(bool enabled)
+{
+  uvl_jsonl_diagnostics_enabled_ = enabled;
+}
+
+const UVLFrameTrace & Tracker::uvl_frame_trace() const { return uvl_frame_trace_; }
+
 std::string Tracker::state() const { return state_; }
 
 const AssociationDebug & Tracker::association_debug() const { return association_debug_; }
@@ -516,6 +561,7 @@ void Tracker::update_candidate_target(
       candidate_valid_ = false;
       candidate_detect_count_ = 0;
       candidate_temp_lost_count_ = 0;
+      candidate_pnp_rotation_history_.fill(std::nullopt);
     }
     return;
   }
@@ -526,6 +572,7 @@ void Tracker::update_candidate_target(
     candidate_valid_ = false;
     candidate_detect_count_ = 0;
     candidate_temp_lost_count_ = 0;
+    candidate_pnp_rotation_history_.fill(std::nullopt);
   }
 
   target_.predict(t);
@@ -540,13 +587,14 @@ void Tracker::update_candidate_target(
   };
 
   if (!candidate_valid_) {
+    candidate_pnp_rotation_history_.fill(std::nullopt);
     if (!allow_new_candidate) return;
     // 初始化只取离主目标预测装甲板足够远的首个可解观测，避免把主车另一块板当成第二辆车。
     for (auto & detection : armors) {
       if (use_enemy_color && detection.color != enemy_color_) continue;
       Armor observed = detection;
       try {
-        solver_.solve(observed);
+        if (!solver_.solve(observed)) continue;
       } catch (const cv::Exception &) {
         continue;
       }
@@ -604,6 +652,7 @@ void Tracker::update_candidate_target(
         measurement_distance_variance_offset_, measurement_armor_yaw_variance_log_scale_,
         measurement_armor_yaw_variance_offset_);
       candidate_target_.set_measurement_armor_tilt_variance(measurement_armor_tilt_variance_);
+      candidate_pnp_rotation_history_[0] = observed.pnp_rotation_world;
       candidate_valid_ = true;
       candidate_detect_count_ = 1;
       candidate_temp_lost_count_ = 0;
@@ -627,7 +676,14 @@ void Tracker::update_candidate_target(
     for (std::size_t id = 0; id < predicted_armors.size(); ++id) {
       Armor observed = detection;
       try {
-        solver_.solve(observed, predicted_armors[id]);
+        // 候选连续稳定前不使用它自身生成的姿态先验，以免锁住错误 IPPE 分支。
+        const auto rotation_prior = candidate_detect_count_ >= min_detect_count_
+          ? std::optional<Eigen::Matrix3d>(candidate_target_.armor_rotation_matrix(id))
+          : std::nullopt;
+        const auto previous_rotation = id < candidate_pnp_rotation_history_.size()
+          ? candidate_pnp_rotation_history_[id] : std::nullopt;
+        if (!solver_.solve(
+            observed, predicted_armors[id], rotation_prior, previous_rotation)) continue;
       } catch (const cv::Exception &) {
         continue;
       }
@@ -658,6 +714,11 @@ void Tracker::update_candidate_target(
       : candidate_target_.update(
           *best_observation, best_id, std::nullopt, candidate_max_angular_velocity));
   if (candidate_update_accepted) {
+    if (best_observation && best_id >= 0 &&
+        static_cast<std::size_t>(best_id) < candidate_pnp_rotation_history_.size()) {
+      candidate_pnp_rotation_history_[static_cast<std::size_t>(best_id)] =
+        best_observation->pnp_rotation_world;
+    }
     ++candidate_detect_count_;
     candidate_temp_lost_count_ = 0;
   } else {
@@ -669,6 +730,7 @@ void Tracker::update_candidate_target(
     candidate_valid_ = false;
     candidate_detect_count_ = 0;
     candidate_temp_lost_count_ = 0;
+    candidate_pnp_rotation_history_.fill(std::nullopt);
   }
 }
 
@@ -681,6 +743,7 @@ bool Tracker::promote_candidate_if_ready()
 
   // 复制整份独立后验，避免从旧主目标状态拼接位置、姿态或协方差。
   target_ = candidate_target_;
+  pnp_rotation_history_ = candidate_pnp_rotation_history_;
   tracked_label_ = target_.name;
   geometry_branch_ = candidate_geometry_branch_;
   geometry_constraint_active_ = geometry_branch_ == "standard_four" &&
@@ -713,6 +776,7 @@ std::list<Target> Tracker::track(
   EndpointRangeShadowMap * endpoint_range_shadow)
 {
   association_debug_ = AssociationDebug{};
+  uvl_frame_trace_ = UVLFrameTrace{};
   observation_accepted_ = false;
   rejected_unknown_geometry_ = false;
   auto dt = tools::delta_time(t, last_timestamp_);
@@ -798,6 +862,7 @@ std::tuple<omniperception::DetectionResult, std::list<Target>> Tracker::track(
   std::chrono::steady_clock::time_point t, bool use_enemy_color)
 {
   association_debug_ = AssociationDebug{};
+  uvl_frame_trace_ = UVLFrameTrace{};
   observation_accepted_ = false;
   rejected_unknown_geometry_ = false;
   omniperception::DetectionResult switch_target{std::list<Armor>(), t, 0, 0};
@@ -960,11 +1025,132 @@ void Tracker::push_recent_name(std::optional<ArmorName> name)
   }
 }
 
+std::optional<std::pair<Target, Armor>> Tracker::build_joint_standard_target(
+  const std::list<Armor> & armors, std::chrono::steady_clock::time_point t) const
+{
+  if (!standard_joint_bootstrap_enabled_ || observation_model_ != "uvl" || armors.size() < 2 ||
+      armors.front().points.size() != 4) {
+    return std::nullopt;
+  }
+
+  const Armor & anchor = armors.front();
+  const auto branches = solver_.pnp_candidates(anchor);
+  const Eigen::VectorXd covariance{{
+    standard_initial_position_variance_, standard_initial_velocity_variance_,
+    standard_initial_position_variance_, standard_initial_velocity_variance_,
+    standard_initial_position_variance_, standard_initial_velocity_variance_,
+    standard_initial_center_yaw_variance_, standard_initial_angular_velocity_variance_,
+    standard_radius_variance_, standard_radius_delta_variance_,
+    standard_height_delta_variance_, standard_initial_tilt_variance_,
+    standard_initial_tilt_variance_}};
+  const auto ordered_corner_rms = [this](const Armor & observed, const Target & fitted, int id) {
+    const auto predicted = fitted.armor_xyza_list();
+    if (id < 0 || static_cast<std::size_t>(id) >= predicted.size() ||
+        observed.points.size() != 4) {
+      return std::numeric_limits<double>::infinity();
+    }
+    const auto pixels = solver_.reproject_armor_pose(
+      predicted[static_cast<std::size_t>(id)].head(3),
+      fitted.armor_rotation_matrix(id), observed.type);
+    if (pixels.size() != 4) return std::numeric_limits<double>::infinity();
+    std::array<AssociationPoint2d, 4> measurement{};
+    std::array<AssociationPoint2d, 4> projection{};
+    for (std::size_t i = 0; i < measurement.size(); ++i) {
+      measurement[i] = {observed.points[i].x, observed.points[i].y};
+      projection[i] = {pixels[i].x, pixels[i].y};
+    }
+    const auto error = association_quad_geometry_error(measurement, projection, true);
+    return error.valid ? error.corner_rms_px : std::numeric_limits<double>::infinity();
+  };
+
+  std::optional<std::pair<Target, Armor>> best;
+  double best_score = std::numeric_limits<double>::infinity();
+  double best_max_rms = std::numeric_limits<double>::infinity();
+  int best_branch = -1;
+  int best_neighbor_id = -1;
+  // 首板的两个 IPPE 解都能有极小单板误差，必须让另一块板共同约束整车姿态。
+  for (std::size_t branch_index = 0; branch_index < branches.size(); ++branch_index) {
+    const auto & branch = branches[branch_index];
+    if (!branch.physically_valid || !branch.reprojection_gate_passed ||
+        !std::isfinite(branch.gravity_cost) || !branch.xyz_in_world.allFinite() ||
+        !branch.R_armor2world.allFinite()) continue;
+    Armor seed = anchor;
+    solver_.apply_pnp_candidate(seed, branch);
+    for (auto other = std::next(armors.begin()); other != armors.end(); ++other) {
+      if (other->name != anchor.name || other->type != anchor.type ||
+          other->points.size() != 4) continue;
+      for (const int neighbor_id : {1, 3}) {
+        try {
+          Target fitted(seed, t, standard_radius_, 4, covariance);
+          fitted.set_process_noise_variances(
+            standard_translation_acceleration_variance_,
+            standard_angular_acceleration_variance_);
+          if (standard_geometry_constraint_) {
+            fitted.set_geometry_constraint(
+              standard_radius_, 0.0, standard_radius_variance_,
+              standard_radius_delta_variance_);
+          } else if (standard_radius_delta_constraint_) {
+            fitted.set_radius_delta_constraint(0.0, standard_radius_delta_variance_);
+          }
+          configure_observation_model(fitted);
+          const std::vector<UVLBarObservation> bars{
+            {anchor.points[0], anchor.points[3], 0, true},
+            {anchor.points[1], anchor.points[2], 0, false},
+            {other->points[0], other->points[3], neighbor_id, true},
+            {other->points[1], other->points[2], neighbor_id, false}};
+          if (!fitted.update_uvl_bars(bars, solver_, uvl_iteration_num_)) continue;
+          const auto state = fitted.ekf_x();
+          if (!state.allFinite() || state[8] <= 0.05 || state[8] >= 0.5 ||
+              state[8] + state[9] <= 0.05 || state[8] + state[9] >= 0.5) continue;
+          const double anchor_rms = ordered_corner_rms(anchor, fitted, 0);
+          const double neighbor_rms = ordered_corner_rms(*other, fitted, neighbor_id);
+          const double max_rms = std::max(anchor_rms, neighbor_rms);
+          if (!std::isfinite(max_rms) ||
+              max_rms > standard_joint_bootstrap_corner_rms_max_px_) continue;
+          const double normalized_corner_cost =
+            (anchor_rms * anchor_rms + neighbor_rms * neighbor_rms) /
+            (standard_joint_bootstrap_corner_rms_max_px_ *
+            standard_joint_bootstrap_corner_rms_max_px_);
+          // 双板几何负责拟合一致性，初始板的重力先验作为软项参与同一评分。
+          const double score = branch.gravity_cost + normalized_corner_cost;
+          if (score >= best_score) continue;
+          best_score = score;
+          best_max_rms = max_rms;
+          best_branch = static_cast<int>(branch_index);
+          best_neighbor_id = neighbor_id;
+          best.emplace(std::move(fitted), seed);
+        } catch (const std::exception &) {
+          // 单个几何假设无效时继续尝试其他分支，不影响单板建轨路径。
+        }
+      }
+    }
+  }
+  if (best) {
+    tools::logger()->info(
+      "[Tracker] Joint bootstrap: IPPE branch={} neighbor_id={} max_corner_rms={:.1f}px",
+      best_branch, best_neighbor_id, best_max_rms);
+  }
+  return best;
+}
+
 bool Tracker::set_target(
   std::list<Armor> & armors, std::chrono::steady_clock::time_point t, bool pose_solved,
   EndpointRangeShadowMap * endpoint_range_shadow_map)
 {
   if (armors.empty()) return false;
+
+  if (!pose_solved) {
+    // 几何或重投影无效的检测不参与建轨；继续尝试同帧的其他装甲板。
+    auto selected = armors.end();
+    for (auto it = armors.begin(); it != armors.end(); ++it) {
+      if (solver_.solve(*it)) {
+        selected = it;
+        break;
+      }
+    }
+    if (selected == armors.end()) return false;
+    armors.splice(armors.begin(), armors, selected);
+  }
 
   auto & armor = armors.front();
   // 根据兵种优化初始化参数
@@ -976,7 +1162,6 @@ bool Tracker::set_target(
     !is_balance && armor.name != ArmorName::outpost && armor.name != ArmorName::base;
 
   // 已通过关联的观测保留其 IPPE 姿态分支，重建模型时不重新求解。
-  if (!pose_solved) solver_.solve(armor);
   EndpointRangeShadowDebug * endpoint_shadow = nullptr;
   if (endpoint_range_shadow_map != nullptr) {
     const auto it = endpoint_range_shadow_map->find(&armor);
@@ -990,14 +1175,15 @@ bool Tracker::set_target(
       fitted_armor.points.assign(
         endpoint_shadow->fitted_points.begin(), endpoint_shadow->fitted_points.end());
       try {
-        solver_.solve(fitted_armor);
-        const double fitted_distance = fitted_armor.ypd_in_world[2];
-        endpoint_shadow->selected_fitted_distance_m = fitted_distance;
-        if (std::isfinite(fitted_distance) && fitted_distance > 0.0) {
+        if (solver_.solve(fitted_armor)) {
+          const double fitted_distance = fitted_armor.ypd_in_world[2];
+          endpoint_shadow->selected_fitted_distance_m = fitted_distance;
+          if (std::isfinite(fitted_distance) && fitted_distance > 0.0) {
           // 初始化只替換距離，角度和板面 yaw 仍取原始 YOLO 角點的 PnP。
-          armor.ypd_in_world[2] = fitted_distance;
-          armor.xyz_in_world = tools::ypd2xyz(armor.ypd_in_world);
-          endpoint_shadow->distance_replaced = true;
+            armor.ypd_in_world[2] = fitted_distance;
+            armor.xyz_in_world = tools::ypd2xyz(armor.ypd_in_world);
+            endpoint_shadow->distance_replaced = true;
+          }
         }
       } catch (const cv::Exception &) {
         // 拟合 PnP 失败时继续使用原始距离，让影子试验只影响合格帧。
@@ -1005,6 +1191,7 @@ bool Tracker::set_target(
     }
   }
   geometry_constraint_active_ = false;
+  bool joint_initialized = false;
 
   if (is_balance) {
     geometry_branch_ = "balance_two";
@@ -1032,29 +1219,39 @@ bool Tracker::set_target(
 
   else if (is_standard_four_armor) {
     geometry_branch_ = "standard_four";
-    // 单块装甲无法同时确定车辆中心和半径，因此 r 保持软先验；
-    // 半径差 l 可按实测尺寸单独约束，不必连带固定 r。
-    Eigen::VectorXd P0_dig{
-      {standard_initial_position_variance_, standard_initial_velocity_variance_,
-       standard_initial_position_variance_, standard_initial_velocity_variance_,
-       standard_initial_position_variance_, standard_initial_velocity_variance_,
-       standard_initial_center_yaw_variance_,
-       standard_initial_angular_velocity_variance_, standard_radius_variance_,
-       standard_radius_delta_variance_, standard_height_delta_variance_,
-       standard_initial_tilt_variance_, standard_initial_tilt_variance_}};
-    target_ = Target(armor, t, standard_radius_, 4, P0_dig);
-    target_.set_process_noise_variances(
-      standard_translation_acceleration_variance_, standard_angular_acceleration_variance_);
-    if (standard_geometry_constraint_) {
-      // 整体几何约束会同时固定 r 和 l。
-      target_.set_geometry_constraint(
-        standard_radius_, 0.0, standard_radius_variance_,
-        standard_radius_delta_variance_);
-      geometry_constraint_active_ = true;
-    } else if (standard_radius_delta_constraint_) {
-      // 实测两组装甲半径差为零时，只固定 l，继续让观测修正 r。
-      target_.set_radius_delta_constraint(0.0, standard_radius_delta_variance_);
-      geometry_constraint_active_ = true;
+    const auto joint = !pose_solved ? build_joint_standard_target(armors, t) : std::nullopt;
+    if (joint) {
+      // 联合解已经吸收本帧两块板，不再按单板最低 IPPE 误差重建一次。
+      target_ = joint->first;
+      armor = joint->second;
+      joint_initialized = true;
+      geometry_constraint_active_ =
+        standard_geometry_constraint_ || standard_radius_delta_constraint_;
+    } else {
+      // 单块装甲无法同时确定车辆中心和半径，因此 r 保持软先验；
+      // 半径差 l 可按实测尺寸单独约束，不必连带固定 r。
+      Eigen::VectorXd P0_dig{
+        {standard_initial_position_variance_, standard_initial_velocity_variance_,
+         standard_initial_position_variance_, standard_initial_velocity_variance_,
+         standard_initial_position_variance_, standard_initial_velocity_variance_,
+         standard_initial_center_yaw_variance_,
+         standard_initial_angular_velocity_variance_, standard_radius_variance_,
+         standard_radius_delta_variance_, standard_height_delta_variance_,
+         standard_initial_tilt_variance_, standard_initial_tilt_variance_}};
+      target_ = Target(armor, t, standard_radius_, 4, P0_dig);
+      target_.set_process_noise_variances(
+        standard_translation_acceleration_variance_, standard_angular_acceleration_variance_);
+      if (standard_geometry_constraint_) {
+        // 整体几何约束会同时固定 r 和 l。
+        target_.set_geometry_constraint(
+          standard_radius_, 0.0, standard_radius_variance_,
+          standard_radius_delta_variance_);
+        geometry_constraint_active_ = true;
+      } else if (standard_radius_delta_constraint_) {
+        // 实测两组装甲半径差为零时，只固定 l，继续让观测修正 r。
+        target_.set_radius_delta_constraint(0.0, standard_radius_delta_variance_);
+        geometry_constraint_active_ = true;
+      }
     }
   }
 
@@ -1065,11 +1262,15 @@ bool Tracker::set_target(
     measurement_distance_variance_offset_, measurement_armor_yaw_variance_log_scale_,
     measurement_armor_yaw_variance_offset_);
   target_.set_measurement_armor_tilt_variance(measurement_armor_tilt_variance_);
+  pnp_rotation_history_.fill(std::nullopt);
+  pnp_rotation_history_[0] = armor.pnp_rotation_world;
   if (endpoint_shadow != nullptr) endpoint_shadow->update_accepted = true;
   tracked_label_ = armor.name;
   observation_accepted_ = true;
   target_generation_++;
-  successful_capture_updates_ = 0;
+  successful_capture_updates_ = joint_initialized ? 1 : 0;
+  joint_bootstrap_confirmed_ = joint_initialized;
+  joint_bootstrap_attempts_ = 0;
   return true;
 }
 
@@ -1078,7 +1279,55 @@ bool Tracker::update_target(
   std::optional<NameVote>, EndpointRangeShadowMap * endpoint_range_shadow_map,
   const std::list<Lightbar> * lightbars)
 {
+  constexpr int kMaxJointBootstrapAttempts = 4;
+  if (standard_joint_bootstrap_enabled_ && observation_model_ == "uvl" &&
+      geometry_branch_ == "standard_four" && !joint_bootstrap_confirmed_ &&
+      joint_bootstrap_attempts_ < kMaxJointBootstrapAttempts &&
+      !armors.empty() && armors.front().name == target_.name &&
+      armors.front().type == target_.armor_type) {
+    // 首帧只有单板时，第二块板出现后立即重判 IPPE 分支，避免沿错误整车中心继续更新。
+    const auto matching_count = std::count_if(
+      armors.begin(), armors.end(), [&armors](const Armor & candidate) {
+        return candidate.name == armors.front().name &&
+          candidate.type == armors.front().type && candidate.points.size() == 4;
+      });
+    if (matching_count >= 2) {
+      ++joint_bootstrap_attempts_;
+      if (auto joint = build_joint_standard_target(armors, t)) {
+        target_ = joint->first;
+        armors.front() = joint->second;
+        pnp_rotation_history_.fill(std::nullopt);
+        pnp_rotation_history_[0] = joint->second.pnp_rotation_world;
+        ++target_generation_;
+        successful_capture_updates_ = 1;
+        joint_bootstrap_confirmed_ = true;
+        observation_accepted_ = true;
+        association_debug_.assignment_mode = "joint_bootstrap";
+        association_debug_.accepted_count = 2;
+        return true;
+      }
+      if (joint_bootstrap_attempts_ == kMaxJointBootstrapAttempts) {
+        tools::logger()->warn(
+          "[Tracker] Joint bootstrap failed after {} two-plate frames; retaining single-plate track",
+          joint_bootstrap_attempts_);
+      }
+    }
+  }
   target_.predict(t);
+  if (uvl_jsonl_diagnostics_enabled_ && observation_model_ == "uvl") {
+    // 记录预测后、任何观测进入 ESEKF 前的状态，纯预测帧也能与更新帧对齐。
+    uvl_frame_trace_.prediction_valid = true;
+    uvl_frame_trace_.target_generation = target_generation_;
+    for (Eigen::Index index = 0; index < Target::kStateSize; ++index) {
+      const double value = target_.ekf().x[index];
+      uvl_frame_trace_.state_before[static_cast<std::size_t>(index)] = value;
+      uvl_frame_trace_.state_after[static_cast<std::size_t>(index)] = value;
+      for (Eigen::Index column = 0; column < Target::kStateSize; ++column) {
+        uvl_frame_trace_.covariance_before[static_cast<std::size_t>(index)]
+          [static_cast<std::size_t>(column)] = target_.ekf().P(index, column);
+      }
+    }
+  }
   const auto predicted_armors = target_.armor_xyza_list();
   if (predicted_armors.empty()) return false;
 
@@ -1101,7 +1350,7 @@ bool Tracker::update_target(
     }
     return center * 0.25F;
   };
-  const auto quad_geometry_error = [](
+  const auto quad_geometry_error = [this](
     const std::vector<cv::Point2f> & observed,
     const std::vector<cv::Point2f> & predicted)
     -> std::optional<AssociationQuadGeometryError> {
@@ -1112,7 +1361,8 @@ bool Tracker::update_target(
       observed_quad[i] = {observed[i].x, observed[i].y};
       predicted_quad[i] = {predicted[i].x, predicted[i].y};
     }
-    auto error = association_quad_geometry_error(observed_quad, predicted_quad);
+    auto error = association_quad_geometry_error(
+      observed_quad, predicted_quad, observation_model_ == "uvl");
     return error.valid ? std::optional<AssociationQuadGeometryError>{error} : std::nullopt;
   };
 
@@ -1121,9 +1371,14 @@ bool Tracker::update_target(
   std::vector<std::optional<cv::Point2f>> predicted_centers(predicted_armors.size());
   for (std::size_t id = 0; id < predicted_armors.size(); ++id) {
     try {
-      predicted_quads[id] = solver_.reproject_armor(
-        predicted_armors[id].head(3), predicted_armors[id][3],
-        target_.armor_type, target_.name);
+      predicted_quads[id] = observation_model_ == "uvl"
+        ? solver_.reproject_armor_pose(
+            predicted_armors[id].head(3),
+            target_.armor_rotation_matrix(static_cast<int>(id)),
+            target_.armor_type)
+        : solver_.reproject_armor(
+            predicted_armors[id].head(3), predicted_armors[id][3],
+            target_.armor_type, target_.name);
       predicted_centers[id] = quad_center(predicted_quads[id]);
     } catch (const cv::Exception &) {
       // 单个模型投影失败只让该候选失去图像排序量，不影响其他候选。
@@ -1158,7 +1413,14 @@ bool Tracker::update_target(
       const auto & predicted = predicted_armors[id];
       // 每个检测框和板号组合独立选择 IPPE 分支，避免先选错板号再固定错误姿态。
       Armor solved_armor = armor;
-      solver_.solve(solved_armor, predicted);
+      const auto rotation_prior = state_ == "tracking"
+        ? std::optional<Eigen::Matrix3d>(target_.armor_rotation_matrix(id))
+        : std::nullopt;
+      const auto previous_rotation = id >= 0 &&
+          static_cast<std::size_t>(id) < pnp_rotation_history_.size()
+        ? pnp_rotation_history_[static_cast<std::size_t>(id)] : std::nullopt;
+      if (!solver_.solve(
+          solved_armor, predicted, rotation_prior, previous_rotation)) continue;
 
       const auto predicted_ypd = tools::xyz2ypd(predicted.head(3));
       const auto matches = target_.match_armors(solved_armor);
@@ -1434,6 +1696,56 @@ bool Tracker::update_target(
       for (const auto & lightbar : *lightbars) {
         if (lightbar.color == enemy_color_) raw_lightbars.push_back(&lightbar);
       }
+      if (uvl_jsonl_diagnostics_enabled_) {
+        uvl_frame_trace_.eligible_lightbar_count = static_cast<int>(raw_lightbars.size());
+      }
+
+      // 两类检测器可能命中同一灯条像素；跨模型板 ID 时也必须去重，避免重复计算信息。
+      const std::size_t eligible_count_before_dedup = raw_lightbars.size();
+      const auto overlaps_full_armor_factor =
+        [this, &frame_uvl_bars](const Lightbar & candidate) {
+          const auto finite_point = [](const cv::Point2f & point) {
+              return std::isfinite(point.x) && std::isfinite(point.y);
+            };
+          if (!finite_point(candidate.top) || !finite_point(candidate.bottom)) return false;
+          const double candidate_length = cv::norm(candidate.top - candidate.bottom);
+          if (!std::isfinite(candidate_length) || candidate_length <= 1e-3) return false;
+
+          for (const auto & full_bar : frame_uvl_bars) {
+            if (full_bar.independent ||
+                !finite_point(full_bar.top) || !finite_point(full_bar.bottom)) {
+              continue;
+            }
+            const double full_length = cv::norm(full_bar.top - full_bar.bottom);
+            if (!std::isfinite(full_length) || full_length <= 1e-3) continue;
+            const double length_ratio =
+              std::min(candidate_length, full_length) / std::max(candidate_length, full_length);
+            if (length_ratio < lightbar_duplicate_min_length_ratio_) continue;
+
+            // 灯条端点顺序可能相反，因此正序、反序都比较，使用两端点平均误差。
+            const double direct_error =
+              (cv::norm(candidate.top - full_bar.top) +
+              cv::norm(candidate.bottom - full_bar.bottom)) / 2.0;
+            const double reversed_error =
+              (cv::norm(candidate.top - full_bar.bottom) +
+              cv::norm(candidate.bottom - full_bar.top)) / 2.0;
+            if (std::min(direct_error, reversed_error) <=
+                lightbar_duplicate_endpoint_gate_px_) {
+              return true;
+            }
+          }
+          return false;
+        };
+      raw_lightbars.erase(
+        std::remove_if(raw_lightbars.begin(), raw_lightbars.end(),
+          [&overlaps_full_armor_factor](const Lightbar * lightbar) {
+            return overlaps_full_armor_factor(*lightbar);
+          }),
+        raw_lightbars.end());
+      if (uvl_jsonl_diagnostics_enabled_) {
+        uvl_frame_trace_.duplicate_lightbar_count =
+          static_cast<int>(eligible_count_before_dedup - raw_lightbars.size());
+      }
 
       std::vector<LightbarMatchEdge> edges;
       for (const int id : nearest_ids) {
@@ -1498,7 +1810,7 @@ bool Tracker::update_target(
           (edge.is_left ? 0 : 1);
         if (light_used[edge.light_index] || slot_used[slot]) continue;
         const auto & lightbar = *raw_lightbars[edge.light_index];
-        frame_uvl_bars.push_back({lightbar.top, lightbar.bottom, edge.armor_id, edge.is_left});
+        frame_uvl_bars.push_back({lightbar.top, lightbar.bottom, edge.armor_id, edge.is_left, true});
         light_used[edge.light_index] = true;
         slot_used[slot] = true;
       }
@@ -1506,11 +1818,28 @@ bool Tracker::update_target(
 
     const auto max_abs_angular_velocity = geometry_branch_ == "standard_four"
       ? standard_max_angular_velocity_ : std::optional<double>{};
+    if (uvl_jsonl_diagnostics_enabled_) {
+      uvl_frame_trace_.observed_bars = frame_uvl_bars;
+      uvl_frame_trace_.independent_factor_count = static_cast<int>(std::count_if(
+        frame_uvl_bars.begin(), frame_uvl_bars.end(),
+        [](const auto & bar) { return bar.independent; }));
+      uvl_frame_trace_.full_armor_factor_count =
+        static_cast<int>(frame_uvl_bars.size()) - uvl_frame_trace_.independent_factor_count;
+      if (frame_uvl_bars.empty()) uvl_frame_trace_.reject_reason = "no_associated_factor";
+    }
     if (!frame_uvl_bars.empty()) {
       // 整板角点与独立灯条共用同一先验做多因子更新，避免重复收缩协方差。
       frame_uvl_accepted = target_.update_uvl_bars(
         frame_uvl_bars, solver_, uvl_iteration_num_, max_abs_angular_velocity,
-        association_update_trace_enabled_ ? &frame_uvl_trace : nullptr);
+        association_update_trace_enabled_ || uvl_jsonl_diagnostics_enabled_
+          ? &frame_uvl_trace : nullptr,
+        uvl_independent_factor_nis_gate_);
+      if (uvl_jsonl_diagnostics_enabled_) {
+        uvl_frame_trace_.update_attempted = frame_uvl_trace.attempted;
+        uvl_frame_trace_.update_accepted = frame_uvl_accepted;
+        uvl_frame_trace_.factors = frame_uvl_trace.uvl_factors;
+        uvl_frame_trace_.reject_reason = frame_uvl_trace.reject_reason;
+      }
     }
   }
 
@@ -1533,16 +1862,27 @@ bool Tracker::update_target(
         fitted_armor.points.assign(
           endpoint_shadow->fitted_points.begin(), endpoint_shadow->fitted_points.end());
         try {
-          solver_.solve(fitted_armor, predicted_armors[candidate.model_id]);
-          const double fitted_distance = fitted_armor.ypd_in_world[2];
-          endpoint_shadow->selected_fitted_distance_m = fitted_distance;
-          if (std::isfinite(fitted_distance) && fitted_distance > 0.0) {
-            // 关联始终用原始 PnP；这里只替换选中观测的径向分量，不动方位和板面 yaw。
-            shadow_measurement.emplace(candidate.solved_armor);
-            shadow_measurement->ypd_in_world[2] = fitted_distance;
-            shadow_measurement->xyz_in_world = tools::ypd2xyz(shadow_measurement->ypd_in_world);
-            measurement = &shadow_measurement.value();
-            endpoint_shadow->distance_replaced = true;
+          const auto rotation_prior = state_ == "tracking"
+            ? std::optional<Eigen::Matrix3d>(
+                target_.armor_rotation_matrix(candidate.model_id))
+            : std::nullopt;
+          const auto previous_rotation = candidate.model_id >= 0 &&
+              static_cast<std::size_t>(candidate.model_id) < pnp_rotation_history_.size()
+            ? pnp_rotation_history_[static_cast<std::size_t>(candidate.model_id)]
+            : std::nullopt;
+          if (solver_.solve(
+              fitted_armor, predicted_armors[candidate.model_id], rotation_prior,
+              previous_rotation)) {
+            const double fitted_distance = fitted_armor.ypd_in_world[2];
+            endpoint_shadow->selected_fitted_distance_m = fitted_distance;
+            if (std::isfinite(fitted_distance) && fitted_distance > 0.0) {
+              // 关联始终用原始 PnP；这里只替换选中观测的径向分量，不动方位和板面 yaw。
+              shadow_measurement.emplace(candidate.solved_armor);
+              shadow_measurement->ypd_in_world[2] = fitted_distance;
+              shadow_measurement->xyz_in_world = tools::ypd2xyz(shadow_measurement->ypd_in_world);
+              measurement = &shadow_measurement.value();
+              endpoint_shadow->distance_replaced = true;
+            }
           }
         } catch (const cv::Exception &) {
           // 同一预测姿态下重求拟合角点失败时，保留原始距离完成本次关联更新。
@@ -1616,12 +1956,18 @@ bool Tracker::update_target(
             branches[0].yaw_in_world - branches[1].yaw_in_world));
           update_debug.ippe_branch_reprojection_gap_px = std::abs(
             branches[0].reprojection_error - branches[1].reprojection_error);
-          const double predicted_yaw = predicted_armors[candidate.model_id][3];
-          const double error0 = std::abs(tools::limit_rad(
-            branches[0].yaw_in_world - predicted_yaw));
-          const double error1 = std::abs(tools::limit_rad(
-            branches[1].yaw_in_world - predicted_yaw));
-          update_debug.selected_ippe_branch_index = error0 <= error1 ? 0 : 1;
+          if (candidate.solved_armor.pnp_branch_index >= 0) {
+            // 物理选择器已给出真实分支；诊断不能继续按旧 yaw 近似重算。
+            update_debug.selected_ippe_branch_index =
+              candidate.solved_armor.pnp_branch_index;
+          } else {
+            const double predicted_yaw = predicted_armors[candidate.model_id][3];
+            const double error0 = std::abs(tools::limit_rad(
+              branches[0].yaw_in_world - predicted_yaw));
+            const double error1 = std::abs(tools::limit_rad(
+              branches[1].yaw_in_world - predicted_yaw));
+            update_debug.selected_ippe_branch_index = error0 <= error1 ? 0 : 1;
+          }
         }
       } catch (const cv::Exception &) {
         // 诊断 PnP 失败只留下空分支记录，不影响已经完成的 Tracker 更新。
@@ -1650,6 +1996,11 @@ bool Tracker::update_target(
     observation_accepted_ = true;
     ++association_debug_.accepted_count;
     *candidate.source_armor = candidate.solved_armor;
+    if (candidate.model_id >= 0 &&
+        static_cast<std::size_t>(candidate.model_id) < pnp_rotation_history_.size()) {
+      pnp_rotation_history_[static_cast<std::size_t>(candidate.model_id)] =
+        candidate.solved_armor.pnp_rotation_world;
+    }
     if (!uvl_mode && geometry_branch_ == "standard_four") ++successful_capture_updates_;
   }
 
@@ -1661,6 +2012,12 @@ bool Tracker::update_target(
     association_debug_.experiment_candidates.reserve(candidates.size());
     for (const auto & candidate : candidates) {
       association_debug_.experiment_candidates.push_back(candidate.debug);
+    }
+  }
+
+  if (uvl_frame_trace_.prediction_valid) {
+    for (Eigen::Index index = 0; index < Target::kStateSize; ++index) {
+      uvl_frame_trace_.state_after[static_cast<std::size_t>(index)] = target_.ekf().x[index];
     }
   }
 
