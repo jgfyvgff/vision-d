@@ -7,13 +7,17 @@
 
 namespace auto_aim
 {
-Shooter::Shooter(const std::string & config_path) : last_command_{false, false, 0, 0}
+Shooter::Shooter(
+  const std::string & config_path, std::optional<bool> auto_fire_override)
+: last_command_{false, false, 0, 0}
 {
   auto yaml = YAML::LoadFile(config_path);
   first_tolerance_ = yaml["first_tolerance"].as<double>() / 57.3;    // degree to rad
   second_tolerance_ = yaml["second_tolerance"].as<double>() / 57.3;  // degree to rad
   judge_distance_ = yaml["judge_distance"].as<double>();
-  auto_fire_ = yaml["auto_fire"].as<bool>();
+  auto_fire_ = auto_fire_override.has_value()
+                 ? *auto_fire_override
+                 : yaml["auto_fire"].as<bool>();
 }
 
 bool Shooter::shoot(

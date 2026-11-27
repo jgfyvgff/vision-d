@@ -2,7 +2,9 @@
 #define AUTO_AIM__AIMER_HPP
 
 #include <Eigen/Dense>
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <list>
 
 #include "io/cboard.hpp"
@@ -20,6 +22,21 @@ struct AimPoint
   int armor_id = -1;
 };
 
+// 单帧 Aimer 飞行时间迭代的记录；iteration=0 表示初始飞行时间种子。
+struct AimerIterationTrace
+{
+  int iteration = -1;
+  int armor_id = -1;
+  int candidate_lock_id = -1;
+  double prediction_dt_ms = -1.0;
+  double input_fly_time_ms = -1.0;
+  double output_fly_time_ms = -1.0;
+  double delta_fly_time_ms = -1.0;
+  double selected_point_yaw_rad = 0.0;
+  double selected_point_distance_m = 0.0;
+  bool converged = false;
+};
+
 class Aimer
 {
 public:
@@ -33,6 +50,10 @@ public:
   double debug_delay_time = 0.0;
   double debug_base_prediction_dt = -1.0;
   double debug_fly_time = -1.0;
+  // 固定容量覆盖初始种子和最多 10 次迭代，避免实时瞄准路径动态分配。
+  std::array<AimerIterationTrace, 11> debug_iteration_trace{};
+  std::size_t debug_iteration_trace_size = 0;
+  bool debug_fly_time_converged = false;
 
   explicit Aimer(const std::string & config_path);
   io::Command aim(

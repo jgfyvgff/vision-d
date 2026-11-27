@@ -17,170 +17,45 @@ namespace auto_aim
 {
 namespace
 {
-// 每个换板段匹配两端位置、速度和加速度，使参考曲线在过渡处保持 C² 连续。
-struct QuinticSegment
+// TX 过渡只需覆盖约 400 ms，较短时域能减少在线 ADMM 计算并改善约束收敛。
+constexpr int TX_MPC_HORIZON = 20;
+
+// 对 wrapped yaw 序列按最短角差展开，供 MPC 在 ±π 附近连续跟踪。
+double preview_yaw_unwrapped(const SwitchPreview & preview, double index)
 {
-  std::array<double, 6> coefficient{};
-  double duration = 0.0;
-
-  double position(double time) const
-  {
-    const double normalized_time = time / duration;
-    return coefficient[0] + normalized_time * (coefficient[1] + normalized_time *
-      (coefficient[2] + normalized_time * (coefficient[3] + normalized_time *
-        (coefficient[4] + normalized_time * coefficient[5]))));
+  const double last_index = static_cast<double>(HORIZON - 1);
+  index = std::max(0.0, index);
+  const int whole = std::min(static_cast<int>(std::floor(index)), HORIZON - 1);
+  double yaw = preview.yaw_rad[0];
+  for (int step = 1; step <= whole; ++step) {
+    yaw += tools::limit_rad(
+      preview.yaw_rad[static_cast<std::size_t>(step)] -
+      preview.yaw_rad[static_cast<std::size_t>(step - 1)]);
   }
-
-  double velocity(double time) const
-  {
-    const double normalized_time = time / duration;
-    return (coefficient[1] + normalized_time * (2.0 * coefficient[2] + normalized_time *
-      (3.0 * coefficient[3] + normalized_time * (4.0 * coefficient[4] +
-        normalized_time * 5.0 * coefficient[5])))) / duration;
-  }
-
-  double acceleration(double time) const
-  {
-    const double normalized_time = time / duration;
-    return (2.0 * coefficient[2] + normalized_time * (6.0 * coefficient[3] + normalized_time *
-      (12.0 * coefficient[4] + normalized_time * 20.0 * coefficient[5]))) /
-      (duration * duration);
-  }
-
-  double peak_absolute_acceleration(double duration) const
-  {
-    // 加速度极值只可能出现在区间端点或 jerk=0 的内部根上。
-    std::array<double, 4> candidates{0.0, 1.0, 0.0, 0.0};
-    std::size_t count = 2;
-    const double a = 60.0 * coefficient[5];
-    const double b = 24.0 * coefficient[4];
-    const double c = 6.0 * coefficient[3];
-    if (std::abs(a) < 1e-12) {
-      if (std::abs(b) >= 1e-12) {
-        const double root = -c / b;
-        if (root > 0.0 && root < 1.0) candidates[count++] = root;
-      }
-    } else {
-      const double discriminant = b * b - 4.0 * a * c;
-      if (discriminant >= 0.0) {
-        const double root = std::sqrt(discriminant);
-        const double first = (-b - root) / (2.0 * a);
-        const double second = (-b + root) / (2.0 * a);
-        if (first > 0.0 && first < 1.0) candidates[count++] = first;
-        if (second > 0.0 && second < 1.0) candidates[count++] = second;
-      }
+  if (index <= last_index) {
+    const double fraction = index - whole;
+    if (whole < HORIZON - 1) {
+      yaw += fraction * tools::limit_rad(
+        preview.yaw_rad[static_cast<std::size_t>(whole + 1)] -
+        preview.yaw_rad[static_cast<std::size_t>(whole)]);
     }
-    double peak = 0.0;
-    for (std::size_t index = 0; index < count; ++index) {
-      peak = std::max(peak, std::abs(acceleration(candidates[index] * duration)));
-    }
-    return peak;
+    return yaw;
   }
-};
-
-QuinticSegment make_quintic(
-  double position_start, double velocity_start, double acceleration_start,
-  double position_end, double velocity_end, double acceleration_end, double duration)
-{
-  QuinticSegment segment;
-  segment.coefficient[0] = position_start;
-  segment.duration = duration;
-  // 归一化到 [0,1] 求多项式，避免 5 ms 短区间的 T⁵ 系数让边界方程病态。
-  segment.coefficient[1] = velocity_start * duration;
-  segment.coefficient[2] = 0.5 * acceleration_start * duration * duration;
-  const double t2 = duration * duration;
-  Eigen::Matrix3d matrix;
-  matrix << 1.0, 1.0, 1.0,
-    3.0, 4.0, 5.0,
-    6.0, 12.0, 20.0;
-  Eigen::Vector3d rhs;
-  rhs << position_end - segment.coefficient[0] - segment.coefficient[1] -
-      segment.coefficient[2],
-    velocity_end * duration - segment.coefficient[1] - 2.0 * segment.coefficient[2],
-    acceleration_end * t2 - 2.0 * segment.coefficient[2];
-  const Eigen::Vector3d tail = matrix.fullPivLu().solve(rhs);
-  segment.coefficient[3] = tail[0];
-  segment.coefficient[4] = tail[1];
-  segment.coefficient[5] = tail[2];
-  return segment;
+  return yaw + (index - last_index) * DT *
+    preview.yaw_vel_rad_s[static_cast<std::size_t>(HORIZON - 1)];
 }
 
-void smooth_switch_axis(
-  Trajectory & trajectory, int position_row, int velocity_row,
-  const std::array<int, HORIZON> & armor_ids, double max_acceleration)
+double preview_yaw_velocity(const SwitchPreview & preview, double index)
 {
-  std::vector<int> boundaries;
-  for (int index = 1; index < HORIZON; ++index) {
-    if (armor_ids[index] >= 0 && armor_ids[index - 1] >= 0 &&
-        armor_ids[index] != armor_ids[index - 1]) {
-      boundaries.push_back(index);
-    }
+  index = std::max(0.0, index);
+  if (index >= HORIZON - 1) {
+    return preview.yaw_vel_rad_s[static_cast<std::size_t>(HORIZON - 1)];
   }
-
-  for (std::size_t switch_index = 0; switch_index < boundaries.size(); ++switch_index) {
-    const int boundary = boundaries[switch_index];
-    const int left_segment_start =
-      switch_index == 0 ? 0 : boundaries[switch_index - 1];
-    const int right_segment_end = switch_index + 1 == boundaries.size()
-      ? HORIZON - 1 : boundaries[switch_index + 1] - 1;
-    const int left_limit = (left_segment_start + boundary - 1) / 2;
-    const int right_limit = (boundary + right_segment_end) / 2;
-    const int max_radius = std::max(boundary - 1 - left_limit, right_limit - boundary);
-    std::optional<QuinticSegment> selected;
-    int selected_left = boundary - 1;
-    int selected_right = boundary;
-    double radius = std::numeric_limits<double>::infinity();
-
-    // 从切换两侧各一个采样点开始扩展，且不越过相邻切换段的中点。
-    for (int sample_radius = 0; sample_radius <= max_radius; ++sample_radius) {
-      const int left = std::max(left_limit, boundary - 1 - sample_radius);
-      const int right = std::min(right_limit, boundary + sample_radius);
-      if (right <= left) continue;
-      const double duration = (right - left) * DT;
-      double acceleration_start = 0.0;
-      double acceleration_end = 0.0;
-      if (left > left_limit) {
-        acceleration_start =
-          (trajectory(velocity_row, left) - trajectory(velocity_row, left - 1)) / DT;
-      } else if (left + 1 < boundary) {
-        acceleration_start =
-          (trajectory(velocity_row, left + 1) - trajectory(velocity_row, left)) / DT;
-      }
-      if (right < right_limit) {
-        acceleration_end =
-          (trajectory(velocity_row, right + 1) - trajectory(velocity_row, right)) / DT;
-      } else if (right - 1 >= boundary) {
-        acceleration_end =
-          (trajectory(velocity_row, right) - trajectory(velocity_row, right - 1)) / DT;
-      }
-      const auto candidate = make_quintic(
-        trajectory(position_row, left), trajectory(velocity_row, left), acceleration_start,
-        trajectory(position_row, right), trajectory(velocity_row, right), acceleration_end,
-        duration);
-      const double peak = candidate.peak_absolute_acceleration(duration);
-      selected = candidate;
-      selected_left = left;
-      selected_right = right;
-      radius = peak;
-      if (peak <= max_acceleration) break;
-    }
-
-    if (!selected || !std::isfinite(radius)) continue;
-    const double duration = (selected_right - selected_left) * DT;
-    for (int index = selected_left; index <= selected_right; ++index) {
-      const double time = (index - selected_left) * DT;
-      trajectory(position_row, index) = selected->position(time);
-      trajectory(velocity_row, index) = selected->velocity(time);
-    }
-  }
-}
-
-void smooth_switches(
-  Trajectory & trajectory, const std::array<int, HORIZON> & armor_ids,
-  double max_yaw_acceleration, double max_pitch_acceleration)
-{
-  smooth_switch_axis(trajectory, 0, 1, armor_ids, max_yaw_acceleration);
-  smooth_switch_axis(trajectory, 2, 3, armor_ids, max_pitch_acceleration);
+  const int whole = static_cast<int>(std::floor(index));
+  const double fraction = index - whole;
+  const double first = preview.yaw_vel_rad_s[static_cast<std::size_t>(whole)];
+  const double second = preview.yaw_vel_rad_s[static_cast<std::size_t>(whole + 1)];
+  return first + fraction * (second - first);
 }
 }  // namespace
 
@@ -190,6 +65,42 @@ Planner::Planner(const std::string & config_path)
   yaw_offset_ = tools::read<double>(yaml, "yaw_offset") / 57.3;
   pitch_offset_ = tools::read<double>(yaml, "pitch_offset") / 57.3;
   fire_thresh_ = tools::read<double>(yaml, "fire_thresh");
+  const double planner_switch_settle_tolerance_deg =
+    yaml["planner_switch_settle_tolerance_deg"].IsDefined()
+      ? yaml["planner_switch_settle_tolerance_deg"].as<double>() : 0.4;
+  if (!std::isfinite(planner_switch_settle_tolerance_deg) ||
+      planner_switch_settle_tolerance_deg <= 0.0 ||
+      planner_switch_settle_tolerance_deg > 1.0) {
+    throw std::invalid_argument(
+      "planner_switch_settle_tolerance_deg must be in (0, 1]");
+  }
+  planner_switch_settle_tolerance_rad_ =
+    planner_switch_settle_tolerance_deg * 3.14159265358979323846 / 180.0;
+  // 反馈对准、参考跟踪和 TX 偏差承担不同职责；旧配置仍共用原门限。
+  fire_alignment_thresh_rad_ =
+    yaml["planner_fire_alignment_thresh_rad"].IsDefined()
+      ? yaml["planner_fire_alignment_thresh_rad"].as<double>() : fire_thresh_;
+  const double tx_follow_rate_deg_s =
+    yaml["planner_tx_follow_rate_deg_s"].IsDefined()
+      ? yaml["planner_tx_follow_rate_deg_s"].as<double>() : 0.0;
+  if (!std::isfinite(fire_thresh_) || fire_thresh_ <= 0.0 || fire_thresh_ > 0.01 ||
+      !std::isfinite(fire_alignment_thresh_rad_) || fire_alignment_thresh_rad_ <= 0.0 ||
+      fire_alignment_thresh_rad_ > 0.01 ||
+      !std::isfinite(tx_follow_rate_deg_s) || tx_follow_rate_deg_s < 0.0 ||
+      tx_follow_rate_deg_s > 100.0) {
+    throw std::invalid_argument("invalid Planner fire/TX limits");
+  }
+  tx_follow_rate_rad_s_ = tx_follow_rate_deg_s * 3.14159265358979323846 / 180.0;
+  switch_preview_tx_enabled_ = yaml["planner_switch_preview_tx_enabled"].IsDefined()
+    ? yaml["planner_switch_preview_tx_enabled"].as<bool>() : false;
+  tx_mpc_rho_ = yaml["planner_tx_mpc_rho"].IsDefined()
+    ? yaml["planner_tx_mpc_rho"].as<double>() : 1.0;
+  if (switch_preview_tx_enabled_ && tx_follow_rate_rad_s_ <= 0.0) {
+    throw std::invalid_argument("switch preview TX requires a positive TX follow rate");
+  }
+  if (!std::isfinite(tx_mpc_rho_) || tx_mpc_rho_ <= 0.0 || tx_mpc_rho_ > 1e4) {
+    throw std::invalid_argument("planner_tx_mpc_rho must be finite and in (0, 10000]");
+  }
   ballistic_resistance_ = yaml["ballistic_resistance"].IsDefined()
                             ? yaml["ballistic_resistance"].as<double>()
                             : 0.092;
@@ -200,11 +111,13 @@ Planner::Planner(const std::string & config_path)
       !std::isfinite(ballistic_gravity_) || ballistic_gravity_ <= 0.0) {
     throw std::invalid_argument("invalid ballistic resistance or gravity configuration");
   }
-  switch_max_yaw_acc_ = tools::read<double>(yaml, "max_yaw_acc");
-  switch_max_pitch_acc_ = tools::read<double>(yaml, "max_pitch_acc");
+  // 主 Planner 可以放宽求解约束；真实 TX 过渡仍需要独立的物理加速度上限。
+  switch_max_yaw_acc_ = yaml["planner_tx_max_yaw_acc_rad_s2"].IsDefined()
+    ? yaml["planner_tx_max_yaw_acc_rad_s2"].as<double>() : 50.0;
+  const double max_pitch_acc = tools::read<double>(yaml, "max_pitch_acc");
   if (!std::isfinite(switch_max_yaw_acc_) || switch_max_yaw_acc_ <= 0.0 ||
-      !std::isfinite(switch_max_pitch_acc_) || switch_max_pitch_acc_ <= 0.0) {
-    throw std::invalid_argument("planner switch smoothing requires positive axis acceleration limits");
+      !std::isfinite(max_pitch_acc) || max_pitch_acc <= 0.0) {
+    throw std::invalid_argument("planner axis acceleration limits must be positive");
   }
   if (yaml["planner_gimbal_response_delay_ms"].IsDefined()) {
     set_gimbal_response_delay_ms(
@@ -232,6 +145,7 @@ Planner::Planner(const std::string & config_path)
 
   setup_yaw_solver(config_path);
   setup_pitch_solver(config_path);
+  if (switch_preview_tx_enabled_) setup_tx_yaw_solver(config_path);
 }
 
 void Planner::set_gimbal_response_delay_ms(double delay_ms)
@@ -250,7 +164,10 @@ void Planner::reset_tx_yaw()
 
 void Planner::prepare_tx_yaw(
     Plan & plan, std::uint64_t target_generation, int armor_id,
-    std::chrono::steady_clock::time_point now)
+    std::chrono::steady_clock::time_point now,
+    const SwitchPreview * switch_preview,
+    std::chrono::steady_clock::time_point preview_origin,
+    const PlannerState * initial_state, bool use_target_reference)
 {
     constexpr double kRadPerDegree = 3.14159265358979323846 / 180.0;
     constexpr double kSpikeGate = 0.5 * kRadPerDegree;
@@ -258,11 +175,16 @@ void Planner::prepare_tx_yaw(
     constexpr double kMaxGapSeconds = 0.15;
     constexpr double kPositionGain = 0.25;
     constexpr double kVelocityGain = 0.10;
+    // 禁火阶跃扫动约 90 ms 到达 90% 响应，提前约 100 ms 开始预览，避免过早离开当前板。
+    constexpr int kPreviewCommitWindowSteps = 10;
+    constexpr double kTimelineLookaheadSeconds = 2.0 * DT;
 
     // 两种求解状态先统一到同一 20 ms 发送时刻，再检查波形连续性。
-    const double raw_yaw = plan.control
-        ? tools::limit_rad(plan.yaw + DT * plan.yaw_vel)
-        : plan.command_target_yaw;
+    const double raw_yaw = use_target_reference
+        ? plan.command_target_yaw
+        : (plan.control
+            ? tools::limit_rad(plan.yaw + DT * plan.yaw_vel)
+            : plan.command_target_yaw);
     if (!plan.diagnostic_valid || armor_id < 0 || !std::isfinite(raw_yaw)) {
         reset_tx_yaw();
         return;
@@ -274,20 +196,214 @@ void Planner::prepare_tx_yaw(
         ? std::chrono::duration<double>(now - line.time).count()
         : 0.0;
     if (!line.valid || line.target_generation != target_generation ||
-        line.armor_id != armor_id || dt <= 0.0 || dt > kMaxGapSeconds) {
-        // 实际换板允许跳变；新板斜率只取该物理板的局部参考，不跨板差分。
+        (!switch_preview_tx_enabled_ && line.armor_id != armor_id) ||
+        dt <= 0.0 || dt > kMaxGapSeconds) {
+        // 新目标或长时间断帧没有可延续的发送状态，按当前物理板重新建线。
+        const bool preserve_previous_tx = use_target_reference &&
+            switch_preview_tx_enabled_ && line.valid &&
+            line.target_generation != target_generation &&
+            dt > 0.0 && dt <= kMaxGapSeconds;
+        const double previous_yaw = line.yaw;
+        const double previous_velocity = line.output_velocity;
         line = {};
         line.valid = true;
         line.target_generation = target_generation;
         line.armor_id = armor_id;
         line.time = now;
-        line.yaw = raw_yaw;
-        line.velocity = std::isfinite(plan.command_target_yaw_vel)
-            ? plan.command_target_yaw_vel
-            : 0.0;
-        plan.tx_yaw = static_cast<float>(raw_yaw);
+        const bool start_from_feedback = use_target_reference &&
+            switch_preview_tx_enabled_ && initial_state &&
+            std::isfinite(initial_state->yaw) &&
+            std::isfinite(initial_state->yaw_vel);
+        // Tracker generation 变化时延续上一条实际 TX 状态，避免重置造成角度阶跃。
+        // 真正断流后才用反馈重建，避免把旧目标命令延续到新接管时刻。
+        line.yaw = preserve_previous_tx ? previous_yaw + previous_velocity * dt
+            : (start_from_feedback ? initial_state->yaw : raw_yaw);
+        line.velocity = preserve_previous_tx ? previous_velocity
+            : start_from_feedback ? initial_state->yaw_vel
+            : (std::isfinite(plan.command_target_yaw_vel)
+                ? plan.command_target_yaw_vel : 0.0);
+        if (switch_preview_tx_enabled_ && !start_from_feedback) {
+            line.velocity = std::clamp(
+                line.velocity, -tx_follow_rate_rad_s_, tx_follow_rate_rad_s_);
+        }
+        line.output_velocity = line.velocity;
+        if (start_from_feedback) {
+            line.phase = TxYawLine::Phase::settling;
+            line.trajectory_target_id = armor_id;
+            plan.fire = false;
+        }
+        plan.tx_yaw = static_cast<float>(tools::limit_rad(line.yaw));
+        plan.tx_yaw_vel_rad_s = static_cast<float>(line.output_velocity);
+        plan.tx_yaw_acc_rad_s2 = 0.0F;
+        if (preserve_previous_tx) {
+            plan.tx_step_yaw_rad = std::abs(previous_velocity * dt);
+        }
         plan.tx_yaw_valid = true;
         return;
+    }
+
+    const double previous_tx = tools::limit_rad(line.yaw + line.preview_advance);
+    const double previous_output_velocity = line.output_velocity;
+    if (switch_preview_tx_enabled_) {
+        using Clock = std::chrono::steady_clock;
+        const auto lookahead = std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double>(kTimelineLookaheadSeconds));
+        const auto send_time = now + lookahead;
+        const bool armor_switched = line.armor_id != armor_id;
+        if (armor_switched) {
+            plan.tx_armor_switch = true;
+            line.armor_id = armor_id;
+            line.preview_candidate_id = -1;
+            line.preview_candidate_count = 0;
+            // 真实切板后改为 MPC 跟随当前板参考；不把旧板的预测曲线继续外推。
+            line.phase = TxYawLine::Phase::settling;
+            line.trajectory_target_id = armor_id;
+        }
+
+        const bool preview_candidate =
+            !armor_switched && line.phase == TxYawLine::Phase::tracking &&
+            switch_preview && switch_preview->valid &&
+            switch_preview->switch_id >= 0 &&
+            switch_preview->switch_id != armor_id &&
+            switch_preview->switch_step >= 1 &&
+            switch_preview->switch_step <= kPreviewCommitWindowSteps &&
+            switch_preview->armor_id[
+                static_cast<std::size_t>(switch_preview->switch_step)] ==
+                switch_preview->switch_id;
+        if (preview_candidate) {
+            if (line.preview_candidate_id == switch_preview->switch_id) {
+                ++line.preview_candidate_count;
+            } else {
+                line.preview_candidate_id = switch_preview->switch_id;
+                line.preview_candidate_count = 1;
+            }
+            if (line.preview_candidate_count >= 2) {
+                // 两帧确认后锁定目标板；TX MPC 直接跟踪 Planner 的统一时间轴预览。
+                line.phase = TxYawLine::Phase::switching;
+                line.trajectory_target_id = switch_preview->switch_id;
+                line.preview_candidate_id = -1;
+                line.preview_candidate_count = 0;
+            }
+        } else if (line.phase == TxYawLine::Phase::tracking) {
+            line.preview_candidate_id = -1;
+            line.preview_candidate_count = 0;
+        }
+
+        if (line.phase != TxYawLine::Phase::tracking) {
+        // 按固定 10 ms 动力学离散化做有限时域跟踪，控制量是角加速度。
+        Eigen::Matrix<double, 2, TX_MPC_HORIZON> x_ref;
+        Eigen::Matrix<double, 1, TX_MPC_HORIZON - 1> u_ref;
+        const auto previous_send_time = line.time + lookahead;
+        const double previous_send_index =
+            std::chrono::duration<double>(previous_send_time - preview_origin).count() / DT;
+        bool has_preview_reference = line.phase == TxYawLine::Phase::switching &&
+            switch_preview && switch_preview->valid;
+        double previous_wrapped_yaw = 0.0;
+        double previous_reference_yaw = line.yaw;
+        for (int step = 0; step < TX_MPC_HORIZON; ++step) {
+            if (has_preview_reference) {
+                const double index = previous_send_index + step;
+                const double wrapped_yaw = tools::limit_rad(
+                    preview_yaw_unwrapped(*switch_preview, index));
+                if (step == 0) {
+                    previous_reference_yaw = line.yaw +
+                        tools::limit_rad(wrapped_yaw - tools::limit_rad(line.yaw));
+                } else {
+                    previous_reference_yaw +=
+                        tools::limit_rad(wrapped_yaw - previous_wrapped_yaw);
+                }
+                previous_wrapped_yaw = wrapped_yaw;
+                x_ref(0, step) = previous_reference_yaw;
+                x_ref(1, step) = preview_yaw_velocity(*switch_preview, index);
+            } else if (line.phase == TxYawLine::Phase::switching) {
+                // 预览暂缺时先保持已发送角，禁火等待下一帧有效参考，避免追向旧板。
+                x_ref(0, step) = line.yaw;
+                x_ref(1, step) = 0.0;
+            } else {
+                // 切板已发生后使用当前板实时参考及其斜率，不再追踪下一次预览切板。
+                const double target_velocity = std::isfinite(plan.command_target_yaw_vel)
+                    ? plan.command_target_yaw_vel : 0.0;
+                const double horizon_from_current = step * DT - dt;
+                x_ref(0, step) = line.yaw + tools::limit_rad(
+                    raw_yaw + target_velocity * horizon_from_current -
+                    tools::limit_rad(line.yaw));
+                x_ref(1, step) = target_velocity;
+            }
+        }
+        for (int step = 0; step < TX_MPC_HORIZON - 1; ++step) {
+            u_ref(0, step) = std::clamp(
+                (x_ref(1, step + 1) - x_ref(1, step)) / DT,
+                -switch_max_yaw_acc_, switch_max_yaw_acc_);
+        }
+
+        // 从上一帧实际发送角的差分速度起步，确保 MPC 加速度约束连续作用于 TX 输出。
+        Eigen::Vector2d x0(line.yaw, line.output_velocity);
+        int solver_status = tiny_set_x0(tx_yaw_solver_, x0);
+        if (solver_status == 0) {
+            solver_status = tiny_set_x_ref(tx_yaw_solver_, x_ref);
+        }
+        if (solver_status == 0) {
+            solver_status = tiny_set_u_ref(tx_yaw_solver_, u_ref);
+        }
+        if (solver_status == 0) {
+            solver_status = tiny_solve(tx_yaw_solver_);
+        }
+        if (solver_status == 0) {
+            // TinyMPC 每次求解末尾才把新 Xref 写入线性项；首轮在零初值上可能
+            // 因约束残差为零提前停止，再解一轮才能让新参考影响控制量。
+            solver_status = tiny_solve(tx_yaw_solver_);
+        }
+        plan.tx_mpc_solver_status = solver_status;
+        plan.tx_mpc_iterations = tx_yaw_solver_->solution->iter;
+        plan.tx_mpc_primal_residual_max = std::max(
+            tx_yaw_solver_->work->primal_residual_state,
+            tx_yaw_solver_->work->primal_residual_input);
+        plan.tx_mpc_dual_residual_max = std::max(
+            tx_yaw_solver_->work->dual_residual_state,
+            tx_yaw_solver_->work->dual_residual_input);
+        const bool action_finite = tx_yaw_solver_->work->u.allFinite() &&
+            tx_yaw_solver_->work->x.allFinite();
+        const bool solved = solver_status == 0 && action_finite;
+        plan.tx_mpc_action_finite = action_finite;
+        plan.tx_mpc_valid = solved;
+        const double old_velocity = line.output_velocity;
+        // 即使迭代未收敛，只要控制量有限也可在硬限幅内继续过渡；非有限时受限减速，
+        // 不能沿用旧速度自由漂移。切板阶段始终禁火，收敛状态也会写入诊断。
+        const double acceleration = action_finite
+            ? std::clamp(tx_yaw_solver_->work->u(0, 0),
+                         -switch_max_yaw_acc_, switch_max_yaw_acc_)
+            : std::clamp(-old_velocity / dt,
+                         -switch_max_yaw_acc_, switch_max_yaw_acc_);
+        double output_velocity = old_velocity + acceleration * dt;
+        double output = line.yaw + old_velocity * dt + 0.5 * acceleration * dt * dt;
+        line.yaw = output;
+        line.velocity = output_velocity;
+        line.output_velocity = output_velocity;
+        line.preview_advance = 0.0;
+        line.time = now;
+        line.rejected_count = 0;
+
+        plan.tx_yaw = static_cast<float>(tools::limit_rad(output));
+        plan.tx_yaw_valid = true;
+        plan.tx_cross_board_follow = true;
+        plan.tx_switch_preview_active = line.phase == TxYawLine::Phase::switching;
+        plan.tx_timeline_phase =
+            line.phase == TxYawLine::Phase::switching ? 1 : 2;
+        plan.tx_step_yaw_rad = std::abs(tools::limit_rad(output - previous_tx));
+        plan.tx_to_raw_error_rad = std::abs(tools::limit_rad(output - raw_yaw));
+        plan.tx_mpc_acceleration_rad_s2 = (output_velocity - old_velocity) / dt;
+        plan.tx_yaw_vel_rad_s = static_cast<float>(output_velocity);
+        plan.tx_yaw_acc_rad_s2 = static_cast<float>(plan.tx_mpc_acceleration_rad_s2);
+        // 开火始终按当前物理板的原始目标角校验；预览尚未偏离当前板时保留其资格。
+        if (!action_finite || plan.tx_to_raw_error_rad >= fire_thresh_) {
+            plan.fire = false;
+        }
+        if (line.phase == TxYawLine::Phase::settling && action_finite &&
+            plan.tx_to_raw_error_rad < fire_thresh_) {
+            line.phase = TxYawLine::Phase::tracking;
+        }
+        return;
+        }
     }
 
     const double candidate =
@@ -304,21 +420,30 @@ void Planner::prepare_tx_yaw(
     bool stable_preview = false;
 
     if (std::abs(residual) > kSpikeGate) {
-        // 单帧异常不进入直线状态。连续三帧的新趋势才逐步追上，避免永久锁死。
+        // 单帧异常不进入直线状态。新配置连续两帧同向才限速跟随；旧配置保持三帧恢复。
         const bool consistent =
             line.rejected_count > 0 &&
+            (tx_follow_rate_rad_s_ == 0.0 ||
+             residual * line.last_rejected_residual > 0.0) &&
             std::abs(candidate - line.last_rejected_yaw - line.velocity * dt) <
                 kSpikeGate;
         line.rejected_count = consistent ? line.rejected_count + 1 : 1;
         line.last_rejected_yaw = candidate;
+        line.last_rejected_residual = residual;
         stable_preview =
             preview_candidate &&
             line.preview_switch_id == plan.preview_switch_id &&
             line.rejected_count >= 2;
-        if (line.rejected_count >= 3) {
+        if (tx_follow_rate_rad_s_ > 0.0 && line.rejected_count >= 2) {
+            // 首帧异常仍拒绝；持续同向变化按真实帧间隔限速跟随。
+            const double max_step = tx_follow_rate_rad_s_ * dt;
+            output = line.yaw + std::clamp(
+                candidate - line.yaw, -max_step, max_step);
+        } else if (tx_follow_rate_rad_s_ == 0.0 && line.rejected_count >= 3) {
             output += std::clamp(residual, -kRecoveryStep, kRecoveryStep);
         }
-        plan.tx_yaw_spike_suppressed = true;
+        plan.tx_yaw_spike_suppressed =
+            tx_follow_rate_rad_s_ == 0.0 || line.rejected_count < 2;
     } else {
         line.rejected_count = 0;
         // 小偏差缓慢修正位置和斜率，使斜边接近直线而仍能跟随速度变化。
@@ -338,10 +463,16 @@ void Planner::prepare_tx_yaw(
     line.yaw = output;
     line.time = now;
     const double tx_output = output + line.preview_advance;
+    line.output_velocity = tools::limit_rad(tx_output - previous_tx) / dt;
+    plan.tx_yaw_vel_rad_s = static_cast<float>(line.output_velocity);
+    plan.tx_yaw_acc_rad_s2 = static_cast<float>(
+        (line.output_velocity - previous_output_velocity) / dt);
     plan.tx_preview_advance_yaw =
         static_cast<float>(line.preview_advance);
     plan.tx_yaw = static_cast<float>(tools::limit_rad(tx_output));
     plan.tx_yaw_valid = true;
+    plan.tx_step_yaw_rad = std::abs(tools::limit_rad(tx_output - previous_tx));
+    plan.tx_to_raw_error_rad = std::abs(tools::limit_rad(tx_output - raw_yaw));
     // 最终发送角偏离原规划角时，不沿用原角度计算的开火结论。
     if (plan.tx_yaw_spike_suppressed ||
         std::abs(line.preview_advance) > 1e-6 ||
@@ -350,12 +481,49 @@ void Planner::prepare_tx_yaw(
     }
 }
 
+void Planner::prepare_control_yaw(
+    Plan & plan, std::uint64_t target_generation, int armor_id,
+    const PlannerState & feedback,
+    std::chrono::steady_clock::time_point now,
+    const SwitchPreview * switch_preview,
+    std::chrono::steady_clock::time_point preview_origin)
+{
+    prepare_tx_yaw(
+        plan, target_generation, armor_id, now, switch_preview,
+        preview_origin, &feedback, true);
+    plan.control = plan.control && plan.tx_yaw_valid;
+    if (!plan.control) {
+        plan.fire = false;
+        return;
+    }
+    // 主 MPC 的参考残差只是诊断；控制和开火必须以最终 TX 角为准。
+    plan.fire_reference_error_rad = std::hypot(
+        tools::limit_rad(plan.command_target_yaw - plan.tx_yaw),
+        plan.command_target_pitch - plan.pitch);
+    plan.fire = plan.solver_converged && plan.feedback_alignment_valid &&
+        plan.planner_target_armor_id == armor_id &&
+        plan.tx_timeline_phase == 0 &&
+        !plan.tx_yaw_spike_suppressed &&
+        std::isfinite(plan.fire_reference_error_rad) &&
+        std::isfinite(plan.fire_alignment_error_rad) &&
+        plan.fire_reference_error_rad < fire_thresh_ &&
+        plan.fire_alignment_error_rad < fire_alignment_thresh_rad_;
+}
+
 Plan Planner::plan(Target target, double bullet_speed)
 {
+  constexpr int kPlannerSwitchSettledFrames = 2;
+  std::array<int, HORIZON> selected_armor_ids;
+  selected_armor_ids.fill(-1);
+
   // 0. Check bullet speed
   if (bullet_speed < 10 || bullet_speed > 25) {
     bullet_speed = 22;
   }
+
+    // 先把目标外推到云台响应时刻，再叠加弹丸飞行时间；原版运行入口此前未使用该配置。
+    const double response_lead_s = gimbal_response_delay_ms_ / 1000.0;
+    target.predict(response_lead_s);
 
   // 1. Predict fly_time
   Eigen::Vector3d xyz;
@@ -376,9 +544,37 @@ Plan Planner::plan(Target target, double bullet_speed)
   Trajectory traj;
   try {
     yaw0 = aim(target, bullet_speed)(0);
-    traj = get_trajectory(target, yaw0, bullet_speed);
+    traj = get_trajectory(
+      target, yaw0, bullet_speed, false, std::nullopt, nullptr,
+      nullptr, nullptr, &selected_armor_ids);
   } catch (const std::exception & e) {
     tools::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
+    return {false};
+  }
+
+  const int planner_target_armor_id = selected_armor_ids[HALF_HORIZON];
+  const bool planner_target_switched =
+    planner_target_armor_id >= 0 &&
+    previous_planner_target_armor_id_ >= 0 &&
+    planner_target_armor_id != previous_planner_target_armor_id_;
+  if (planner_target_switched) {
+    planner_switch_retarget_active_ = true;
+    planner_switch_settled_frames_ = 0;
+  }
+  previous_planner_target_armor_id_ = planner_target_armor_id;
+  const bool switch_accel_limit_bypassed = planner_switch_retarget_active_;
+
+  // 切板后持续放开 yaw 加速度边界，让 MPC 追上新板参考；追上后再恢复同板约束。
+  const double yaw_acc_limit = switch_accel_limit_bypassed
+    ? 1e17 : planner_yaw_max_acc_;
+  Eigen::MatrixXd yaw_x_min = Eigen::MatrixXd::Constant(2, HORIZON, -1e17);
+  Eigen::MatrixXd yaw_x_max = Eigen::MatrixXd::Constant(2, HORIZON, 1e17);
+  Eigen::MatrixXd yaw_u_min =
+    Eigen::MatrixXd::Constant(1, HORIZON - 1, -yaw_acc_limit);
+  Eigen::MatrixXd yaw_u_max =
+    Eigen::MatrixXd::Constant(1, HORIZON - 1, yaw_acc_limit);
+  if (tiny_set_bound_constraints(
+        yaw_solver_, yaw_x_min, yaw_x_max, yaw_u_min, yaw_u_max) != 0) {
     return {false};
   }
 
@@ -388,22 +584,40 @@ Plan Planner::plan(Target target, double bullet_speed)
   tiny_set_x0(yaw_solver_, x0);
 
   yaw_solver_->work->Xref = traj.block(0, 0, 2, HORIZON);
-  tiny_solve(yaw_solver_);
+  const int yaw_status = tiny_solve(yaw_solver_);
 
   // 4. Solve pitch
   x0 << traj(2, 0), traj(3, 0);
   tiny_set_x0(pitch_solver_, x0);
 
   pitch_solver_->work->Xref = traj.block(2, 0, 2, HORIZON);
-  tiny_solve(pitch_solver_);
+  const int pitch_status = tiny_solve(pitch_solver_);
 
-  Plan plan;
-  plan.control = true;
+  Plan plan{};
+    plan.gimbal_response_delay_ms = gimbal_response_delay_ms_;
+    plan.target_lead_compensation_ms = gimbal_response_delay_ms_;
+  plan.planner_switch_accel_limit_bypassed = switch_accel_limit_bypassed;
+  plan.planner_target_armor_id_sequence = selected_armor_ids;
+  plan.planner_target_armor_id = selected_armor_ids[HALF_HORIZON];
 
   plan.target_yaw = tools::limit_rad(traj(0, HALF_HORIZON) + yaw0);
   plan.target_pitch = traj(2, HALF_HORIZON);
 
   plan.yaw = tools::limit_rad(yaw_solver_->work->x(0, HALF_HORIZON) + yaw0);
+  if (switch_accel_limit_bypassed) {
+    const double switch_tracking_error_rad =
+      std::abs(tools::limit_rad(plan.target_yaw - plan.yaw));
+    if (std::isfinite(switch_tracking_error_rad) &&
+        switch_tracking_error_rad <= planner_switch_settle_tolerance_rad_) {
+      ++planner_switch_settled_frames_;
+    } else {
+      planner_switch_settled_frames_ = 0;
+    }
+    if (planner_switch_settled_frames_ >= kPlannerSwitchSettledFrames) {
+      planner_switch_retarget_active_ = false;
+      planner_switch_settled_frames_ = 0;
+    }
+  }
   plan.yaw_vel = yaw_solver_->work->x(1, HALF_HORIZON);
   plan.yaw_acc = yaw_solver_->work->u(0, HALF_HORIZON);
 
@@ -411,12 +625,41 @@ Plan Planner::plan(Target target, double bullet_speed)
   plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
   plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
 
-  auto shoot_offset_ = 2;
-  plan.fire =
-    std::hypot(
-      traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
-      traj(2, HALF_HORIZON + shoot_offset_) -
-        pitch_solver_->work->x(0, HALF_HORIZON + shoot_offset_)) < fire_thresh_;
+  plan.yaw_solver_status = yaw_status;
+  plan.pitch_solver_status = pitch_status;
+  plan.yaw_solver_iterations = yaw_solver_->solution->iter;
+  plan.pitch_solver_iterations = pitch_solver_->solution->iter;
+  plan.yaw_primal_residual_max = std::max(
+    yaw_solver_->work->primal_residual_state,
+    yaw_solver_->work->primal_residual_input);
+  plan.yaw_dual_residual_max = std::max(
+    yaw_solver_->work->dual_residual_state,
+    yaw_solver_->work->dual_residual_input);
+  plan.pitch_primal_residual_max = std::max(
+    pitch_solver_->work->primal_residual_state,
+    pitch_solver_->work->primal_residual_input);
+  plan.pitch_dual_residual_max = std::max(
+    pitch_solver_->work->dual_residual_state,
+    pitch_solver_->work->dual_residual_input);
+  plan.diagnostic_valid = std::isfinite(plan.target_yaw) &&
+                          std::isfinite(plan.target_pitch) &&
+                          std::isfinite(plan.yaw) && std::isfinite(plan.yaw_vel) &&
+                          std::isfinite(plan.yaw_acc) && std::isfinite(plan.pitch) &&
+                          std::isfinite(plan.pitch_vel) && std::isfinite(plan.pitch_acc);
+  plan.solver_converged = yaw_status == 0 && pitch_status == 0;
+  // 只要输出有限就继续控制云台；收敛状态单独记录，未收敛时仍禁止开火。
+  plan.control = plan.diagnostic_valid;
+
+  constexpr int shoot_offset = 2;
+  plan.fire_reference_error_rad = std::hypot(
+    tools::limit_rad(
+      traj(0, HALF_HORIZON + shoot_offset) -
+      yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset)),
+    traj(2, HALF_HORIZON + shoot_offset) -
+      pitch_solver_->work->x(0, HALF_HORIZON + shoot_offset));
+  plan.fire = plan.control && plan.solver_converged &&
+              std::isfinite(plan.fire_reference_error_rad) &&
+              plan.fire_reference_error_rad < fire_thresh_;
   return plan;
 }
 
@@ -591,7 +834,6 @@ Plan Planner::plan(
   if (flight.unsolvable || !std::isfinite(flight.fly_time)) return {false};
   target.predict(flight.fly_time);
   fire_target.predict(flight.fly_time);
-  const Target reference_now = target;
   const bool reference_mode = preview_aimer != nullptr && armor_id.has_value();
 
   try {
@@ -603,18 +845,18 @@ Plan Planner::plan(
     int preview_switch_step = -1;
     int preview_switch_id = -1;
     std::array<int, HORIZON> local_preview_armor_ids{};
-    auto * preview_ids = reference_mode
-      ? (switch_preview ? &switch_preview->armor_id : &local_preview_armor_ids)
-      : nullptr;
     const auto traj = get_trajectory(
       target, yaw0, bullet_speed, true, armor_id,
       reference_mode ? preview_aimer : nullptr, &preview_switch_step,
-      &preview_switch_id, preview_ids);
+      &preview_switch_id, &local_preview_armor_ids);
     if (!std::isfinite(yaw0) || !traj.allFinite()) return {false};
     if (switch_preview && reference_mode) {
       switch_preview->valid = true;
       switch_preview->switch_step = preview_switch_step;
       switch_preview->switch_id = preview_switch_id;
+      switch_preview->armor_id = local_preview_armor_ids;
+      switch_preview->trajectory_base_offset_ms =
+        extra_lead_ms + flight.fly_time * 1000.0;
       for (int step = 0; step < HORIZON; ++step) {
         switch_preview->yaw_rad[step] = tools::limit_rad(traj(0, step) + yaw0);
         switch_preview->yaw_vel_rad_s[step] = traj(1, step);
@@ -622,18 +864,7 @@ Plan Planner::plan(
     }
     Eigen::Vector2d yaw_x0(tools::limit_rad(state.yaw - yaw0), state.yaw_vel);
     Eigen::Vector2d pitch_x0(state.pitch, state.pitch_vel);
-    if (reference_mode) {
-      auto before = reference_now;
-      auto after = reference_now;
-      before.predict(-DT);
-      after.predict(DT);
-      // 初始速度只从当前板的连续轨迹求取，避免换板阶跃污染 x0。
-      const auto aim_before = aim(before, bullet_speed, armor_id);
-      const auto aim_after = aim(after, bullet_speed, armor_id);
-      yaw_x0 << traj(0, 0),
-        tools::limit_rad(aim_after(0) - aim_before(0)) / (2 * DT);
-      pitch_x0 << traj(2, 0), (aim_after(1) - aim_before(1)) / (2 * DT);
-    }
+    // 规划初态来自实际云台状态；预览只改变参考轨迹，不能偷偷改写物理初态。
     if (tiny_set_x0(yaw_solver_, yaw_x0) != 0) return {false};
     yaw_solver_->work->Xref = traj.block(0, 0, 2, HORIZON);
     const int yaw_status = tiny_solve(yaw_solver_);
@@ -641,21 +872,24 @@ Plan Planner::plan(
     pitch_solver_->work->Xref = traj.block(2, 0, 2, HORIZON);
     const int pitch_status = tiny_solve(pitch_solver_);
 
-    // 发送协议只有绝对角；第 1 个规划步是当前状态之后 10 ms 的角度诊断。
-    constexpr int next_step = 1;
+    // 第 2 步对应规划后 20 ms；A 的位置更新不含同一步加速度，取第 1 步无法响应新目标。
+    constexpr int next_step = 2;
     constexpr int diagnostic_step = 10;
     Plan plan{};
     plan.gimbal_response_delay_ms = gimbal_response_delay_ms_;
     plan.target_lead_compensation_ms = extra_lead_ms;
+    plan.planner_target_armor_id_sequence = local_preview_armor_ids;
+    plan.planner_target_armor_id = local_preview_armor_ids[next_step];
     // 固定选板入口按当前发射的弹道目标检查反馈；未来 TX 角仍使用响应补偿。
     // 未指定装甲板的入口保留原判据，避免改变其选板行为。
     const double fire_yaw =
       armor_id ? fire_reference(0) : traj(0, 0) + yaw0;
     const double fire_pitch =
       armor_id ? fire_reference(1) : traj(2, 0);
-    plan.feedback_yaw_error_rad =
-      tools::limit_rad(fire_yaw - state.yaw);
-    plan.feedback_pitch_error_rad = fire_pitch - state.pitch;
+  plan.feedback_yaw_error_rad =
+    tools::limit_rad(fire_yaw - state.yaw);
+  plan.feedback_pitch_error_rad = fire_pitch - state.pitch;
+  plan.feedback_alignment_valid = true;
     plan.preview_switch_step = preview_switch_step;
     plan.preview_switch_id = preview_switch_id;
     plan.yaw_solver_status = yaw_status;
@@ -677,28 +911,31 @@ Plan Planner::plan(
         pitch_solver_->work->dual_residual_input);
     plan.target_yaw = tools::limit_rad(traj(0, next_step) + yaw0);
     plan.target_pitch = traj(2, next_step);
-    plan.command_target_yaw = tools::limit_rad(traj(0, 2) + yaw0);
-    plan.command_target_pitch = traj(2, 2);
-    plan.command_target_yaw_vel = yaw_x0(1);
+    plan.command_target_yaw = plan.target_yaw;
+    plan.command_target_pitch = plan.target_pitch;
+    plan.command_target_pitch_vel = traj(3, next_step);
+    plan.command_target_pitch_acc =
+      (traj(3, next_step + 1) - traj(3, next_step)) / DT;
+    plan.command_target_yaw_vel = traj(1, next_step);
     plan.target_yaw_100ms = tools::limit_rad(traj(0, diagnostic_step) + yaw0);
     plan.target_pitch_100ms = traj(2, diagnostic_step);
     plan.yaw = tools::limit_rad(yaw_solver_->work->x(0, next_step) + yaw0);
     plan.yaw_100ms = tools::limit_rad(yaw_solver_->work->x(0, diagnostic_step) + yaw0);
     plan.yaw_vel = yaw_solver_->work->x(1, next_step);
-    plan.yaw_acc = yaw_solver_->work->u(0, 0);
+    plan.yaw_acc = yaw_solver_->work->u(0, next_step);
     plan.pitch = pitch_solver_->work->x(0, next_step);
     plan.pitch_100ms = pitch_solver_->work->x(0, diagnostic_step);
     plan.pitch_vel = pitch_solver_->work->x(1, next_step);
-    plan.pitch_acc = pitch_solver_->work->u(0, 0);
+    plan.pitch_acc = pitch_solver_->work->u(0, next_step);
     plan.fire = false;
     plan.diagnostic_valid = std::isfinite(plan.yaw) && std::isfinite(plan.pitch) &&
                             std::isfinite(plan.yaw_vel) && std::isfinite(plan.pitch_vel) &&
                             std::isfinite(plan.yaw_acc) && std::isfinite(plan.pitch_acc);
     plan.solver_converged = yaw_status == 0 && pitch_status == 0;
-    // 未收敛的 TinyMPC 工作区仍可能有有限数值，只允许只读诊断使用。
-    plan.control = plan.diagnostic_valid && plan.solver_converged;
+    // 与原版运行入口一致：有限的未收敛解仍可控云台，开火必须收敛。
+    plan.control = plan.diagnostic_valid;
     // 当前参考与反馈都要对准；参考轨迹从当前时刻起算，规划误差也应检查
-    // 近未来而非旧居中轨迹的第 52 步。阈值沿用 fire_thresh，单位 rad。
+    // 近未来而非旧居中轨迹的第 52 步。参考与反馈各用对应门限，单位 rad。
     constexpr int fire_check_offset = 2;
     constexpr int fire_check_step = next_step + fire_check_offset;
     plan.fire_reference_error_rad = std::hypot(
@@ -707,10 +944,10 @@ Plan Planner::plan(
       traj(2, fire_check_step) - pitch_solver_->work->x(0, fire_check_step));
     plan.fire_alignment_error_rad = std::hypot(
       plan.feedback_yaw_error_rad, plan.feedback_pitch_error_rad);
-    plan.fire = plan.control &&
+    plan.fire = plan.control && plan.solver_converged &&
                 std::isfinite(plan.fire_alignment_error_rad) &&
                 std::isfinite(plan.fire_reference_error_rad) &&
-                plan.fire_alignment_error_rad < fire_thresh_ &&
+                plan.fire_alignment_error_rad < fire_alignment_thresh_rad_ &&
                 plan.fire_reference_error_rad < fire_thresh_;
     return plan;
   } catch (const std::exception & e) {
@@ -722,7 +959,7 @@ Plan Planner::plan(
 void Planner::setup_yaw_solver(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
-  auto max_yaw_acc = tools::read<double>(yaml, "max_yaw_acc");
+  planner_yaw_max_acc_ = tools::read<double>(yaml, "max_yaw_acc");
   auto Q_yaw = tools::read<std::vector<double>>(yaml, "Q_yaw");
   auto R_yaw = tools::read<std::vector<double>>(yaml, "R_yaw");
 
@@ -735,8 +972,10 @@ void Planner::setup_yaw_solver(const std::string & config_path)
 
   Eigen::MatrixXd x_min = Eigen::MatrixXd::Constant(2, HORIZON, -1e17);
   Eigen::MatrixXd x_max = Eigen::MatrixXd::Constant(2, HORIZON, 1e17);
-  Eigen::MatrixXd u_min = Eigen::MatrixXd::Constant(1, HORIZON - 1, -max_yaw_acc);
-  Eigen::MatrixXd u_max = Eigen::MatrixXd::Constant(1, HORIZON - 1, max_yaw_acc);
+  Eigen::MatrixXd u_min = Eigen::MatrixXd::Constant(
+    1, HORIZON - 1, -planner_yaw_max_acc_);
+  Eigen::MatrixXd u_max = Eigen::MatrixXd::Constant(
+    1, HORIZON - 1, planner_yaw_max_acc_);
   tiny_set_bound_constraints(yaw_solver_, x_min, x_max, u_min, u_max);
 
   // 上限可配：写死 10 时 yaw 长期顶在上限，是否收敛取决于运气。
@@ -767,8 +1006,35 @@ void Planner::setup_pitch_solver(const std::string & config_path)
   pitch_solver_->settings->max_iter = max_iter_;
 }
 
+void Planner::setup_tx_yaw_solver(const std::string & config_path)
+{
+  auto yaml = tools::load(config_path);
+  const auto q_yaw = tools::read<std::vector<double>>(yaml, "Q_yaw");
+  const auto r_yaw = tools::read<std::vector<double>>(yaml, "R_yaw");
+
+  Eigen::MatrixXd A{{1.0, DT}, {0.0, 1.0}};
+  Eigen::MatrixXd B{{0.0}, {DT}};
+  Eigen::VectorXd f{{0.0, 0.0}};
+  Eigen::Matrix<double, 2, 1> Q(q_yaw.data());
+  Eigen::Matrix<double, 1, 1> R(r_yaw.data());
+  tiny_setup(
+    &tx_yaw_solver_, A, B, f, Q.asDiagonal(), R.asDiagonal(),
+    tx_mpc_rho_, 2, 1, TX_MPC_HORIZON, 0);
+
+  // TX MPC 不设状态角速度边界，只限制控制输入对应的角加速度。
+  Eigen::MatrixXd x_min = Eigen::MatrixXd::Constant(2, TX_MPC_HORIZON, -1e17);
+  Eigen::MatrixXd x_max = Eigen::MatrixXd::Constant(2, TX_MPC_HORIZON, 1e17);
+  Eigen::MatrixXd u_min = Eigen::MatrixXd::Constant(
+    1, TX_MPC_HORIZON - 1, -switch_max_yaw_acc_);
+  Eigen::MatrixXd u_max = Eigen::MatrixXd::Constant(
+    1, TX_MPC_HORIZON - 1, switch_max_yaw_acc_);
+  tiny_set_bound_constraints(tx_yaw_solver_, x_min, x_max, u_min, u_max);
+  tx_yaw_solver_->settings->max_iter = max_iter_;
+}
+
 Eigen::Matrix<double, 2, 1> Planner::aim(
-  const Target & target, double bullet_speed, std::optional<int> armor_id)
+  const Target & target, double bullet_speed, std::optional<int> armor_id,
+  int * selected_armor_id)
 {
   Eigen::Vector3d xyz;
   double yaw;
@@ -776,6 +1042,7 @@ Eigen::Matrix<double, 2, 1> Planner::aim(
 
   const auto armors = target.armor_xyza_list();
   bool selected = false;
+  int picked_armor_id = -1;
   for (std::size_t id = 0; id < armors.size(); ++id) {
     if (armor_id && id != static_cast<std::size_t>(*armor_id)) continue;
     const auto & xyza = armors[id];
@@ -785,9 +1052,11 @@ Eigen::Matrix<double, 2, 1> Planner::aim(
       xyz = xyza.head<3>();
       yaw = xyza[3];
       selected = true;
+      picked_armor_id = static_cast<int>(id);
     }
   }
   if (!selected) throw std::out_of_range("Planner armor ID not present");
+  if (selected_armor_id) *selected_armor_id = picked_armor_id;
   debug_xyza = Eigen::Vector4d(xyz.x(), xyz.y(), xyz.z(), yaw);
 
   auto azim = std::atan2(xyz.y(), xyz.x());
@@ -811,7 +1080,8 @@ Trajectory Planner::get_trajectory(
   target.predict(-DT * (start_at_now ? 1 : HALF_HORIZON + 1));
   // 旧入口第 50 列对应当前时刻；实测初态入口第 0 列对应当前时刻。
   target.predict(DT);
-  auto yaw_pitch = aim(target, bullet_speed, selected_id);
+  int yaw_pitch_armor_id = -1;
+  auto yaw_pitch = aim(target, bullet_speed, selected_id, &yaw_pitch_armor_id);
   double previous_yaw_reference = 0.0;
   bool have_previous_yaw_reference = false;
 
@@ -826,12 +1096,19 @@ Trajectory Planner::get_trajectory(
         if (preview_switch_id && next_id) *preview_switch_id = *next_id;
       }
     }
-    // 先沿当前板估计本地斜率，避免把换板角度阶跃误当成瞬时目标速度。
-    const auto same_armor_next = aim(target, bullet_speed, selected_id);
-    const auto yaw_pitch_next = aim(target, bullet_speed, next_id);
-    const double yaw_velocity =
-      tools::limit_rad(same_armor_next(0) - yaw_pitch(0)) / DT;
-    const double pitch_velocity = (same_armor_next(1) - yaw_pitch(1)) / DT;
+    int next_armor_id = -1;
+    const auto yaw_pitch_next = aim(target, bullet_speed, next_id, &next_armor_id);
+    // 当前列的速度属于当前物理板；跨板角度阶跃只能作为选板事件，不能当成目标角速度。
+    auto same_armor_last = target;
+    same_armor_last.predict(-2 * DT);
+    const auto yaw_pitch_last_same =
+      aim(same_armor_last, bullet_speed, yaw_pitch_armor_id);
+    const auto yaw_pitch_next_same =
+      aim(target, bullet_speed, yaw_pitch_armor_id);
+    const double yaw_velocity = tools::limit_rad(
+      yaw_pitch_next_same(0) - yaw_pitch_last_same(0)) / (2 * DT);
+    const double pitch_velocity =
+      (yaw_pitch_next_same(1) - yaw_pitch_last_same(1)) / (2 * DT);
     double yaw_reference = tools::limit_rad(yaw_pitch(0) - yaw0);
     if (have_previous_yaw_reference) {
       yaw_reference = previous_yaw_reference +
@@ -841,15 +1118,11 @@ Trajectory Planner::get_trajectory(
     previous_yaw_reference = yaw_reference;
     have_previous_yaw_reference = true;
     // 本列仍属于 selected_id；next_id 从下一列才生效。
-    if (preview_armor_ids) (*preview_armor_ids)[i] = selected_id.value_or(-1);
+    if (preview_armor_ids) (*preview_armor_ids)[i] = yaw_pitch_armor_id;
 
     yaw_pitch = yaw_pitch_next;
+    yaw_pitch_armor_id = next_armor_id;
     selected_id = next_id;
-  }
-
-  if (preview_armor_ids != nullptr) {
-    smooth_switches(
-      traj, *preview_armor_ids, switch_max_yaw_acc_, switch_max_pitch_acc_);
   }
 
   return traj;

@@ -62,6 +62,8 @@ io::Command Aimer::aim_impl(
   debug_delay_time = 0.0;
   debug_base_prediction_dt = -1.0;
   debug_fly_time = -1.0;
+  debug_iteration_trace_size = 0;
+  debug_fly_time_converged = false;
   if (targets.empty()) {
     // 目标丢失后清除旧锁，避免下一辆车继承上一次的选板 ID。
     lock_id_ = -1;
@@ -124,23 +126,64 @@ io::Command Aimer::aim_impl(
   double final_prediction_dt = -1.0;
   tools::Trajectory current_traj = trajectory0;
   int final_lock_id = lock_id_;
+  int fixed_armor_id = -1;
+  int fixed_candidate_lock_id = lock_id_;
   std::vector<Target> iteration_target(10, target);  // 创建10个目标副本用于迭代预测
 
+  // 每帧最多记录一个初始种子和十次试算；该固定缓冲只供 JSONL 诊断读取。
+  const auto append_iteration_trace = [this](
+      int iteration, int armor_id, int candidate_lock_id, double prediction_dt_s,
+      double input_fly_time_s, double output_fly_time_s, double selected_yaw_rad,
+      double selected_distance_m, bool iteration_converged) {
+    if (debug_iteration_trace_size >= debug_iteration_trace.size()) return;
+    auto & trace = debug_iteration_trace[debug_iteration_trace_size++];
+    trace.iteration = iteration;
+    trace.armor_id = armor_id;
+    trace.candidate_lock_id = candidate_lock_id;
+    trace.prediction_dt_ms = prediction_dt_s * 1000.0;
+    trace.input_fly_time_ms = iteration == 0 ? -1.0 : input_fly_time_s * 1000.0;
+    trace.output_fly_time_ms = output_fly_time_s * 1000.0;
+    trace.delta_fly_time_ms = iteration == 0
+      ? -1.0 : (output_fly_time_s - input_fly_time_s) * 1000.0;
+    trace.selected_point_yaw_rad = selected_yaw_rad;
+    trace.selected_point_distance_m = selected_distance_m;
+    trace.converged = iteration_converged;
+  };
+  append_iteration_trace(
+    0, aim_point0.armor_id, preview_lock_id, debug_base_prediction_dt, -1.0,
+    trajectory0.fly_time, std::atan2(xyz0.y(), xyz0.x()) + yaw_offset_, d0, false);
+
   for (int iter = 0; iter < 10; ++iter) {
+    const double input_fly_time = prev_fly_time;
     // 预测目标在 future + prev_fly_time 时刻的位置
-    auto predict_time = future + std::chrono::microseconds(static_cast<int>(prev_fly_time * 1e6));
+    auto predict_time =
+      future + std::chrono::microseconds(static_cast<int>(input_fly_time * 1e6));
     final_prediction_dt =
       std::chrono::duration<double>(predict_time - timestamp).count();
     iteration_target[iter].predict(predict_time);
 
-    // 计算瞄准点
-    // 各次飞行时间试算均从帧入口的锁开始，避免迭代顺序影响选板。
-    int candidate_lock_id = lock_id_;
-    auto aim_point = choose_aim_point(iteration_target[iter], candidate_lock_id);
-    debug_aim_point = aim_point;
-    if (!aim_point.valid) {
-      return {false, false, 0, 0};
+    // 首轮按预测命中时刻选板；同一次飞行时间求解固定板号，
+    // 只更新该板的预测位置，避免迭代中的板号变化破坏飞行时间收敛。
+    AimPoint aim_point;
+    if (fixed_armor_id < 0) {
+      int candidate_lock_id = lock_id_;
+      aim_point = choose_aim_point(iteration_target[iter], candidate_lock_id);
+      if (!aim_point.valid || aim_point.armor_id < 0) {
+        debug_aim_point = aim_point;
+        return {false, false, 0, 0};
+      }
+      fixed_armor_id = aim_point.armor_id;
+      fixed_candidate_lock_id = candidate_lock_id;
+    } else {
+      const auto predicted_armors = iteration_target[iter].armor_xyza_list();
+      const auto fixed_index = static_cast<std::size_t>(fixed_armor_id);
+      if (fixed_index >= predicted_armors.size()) {
+        debug_aim_point.valid = false;
+        return {false, false, 0, 0};
+      }
+      aim_point = {true, predicted_armors[fixed_index], fixed_armor_id};
     }
+    debug_aim_point = aim_point;
 
     // 计算新弹道
     Eigen::Vector3d xyz = aim_point.xyza.head(3);
@@ -156,10 +199,16 @@ io::Command Aimer::aim_impl(
       debug_aim_point.valid = false;
       return {false, false, 0, 0};
     }
-    final_lock_id = candidate_lock_id;
+    final_lock_id = fixed_candidate_lock_id;
 
     // 检查收敛条件
-    if (std::abs(current_traj.fly_time - prev_fly_time) < 0.001) {
+    const bool iteration_converged =
+      std::abs(current_traj.fly_time - input_fly_time) < 0.001;
+    append_iteration_trace(
+      iter + 1, aim_point.armor_id, fixed_candidate_lock_id, final_prediction_dt,
+      input_fly_time, current_traj.fly_time,
+      std::atan2(xyz.y(), xyz.x()) + yaw_offset_, d, iteration_converged);
+    if (iteration_converged) {
       converged = true;
       break;
     }
@@ -172,6 +221,7 @@ io::Command Aimer::aim_impl(
   double pitch = -(current_traj.pitch + pitch_offset_);  //世界坐标系下pitch向上为负
   debug_prediction_dt = final_prediction_dt;
   debug_fly_time = current_traj.fly_time;
+  debug_fly_time_converged = converged;
   lock_id_ = final_lock_id;
   return {true, false, yaw, pitch};
 }

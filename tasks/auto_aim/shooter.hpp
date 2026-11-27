@@ -1,6 +1,7 @@
 #ifndef AUTO_AIM__SHOOTER_HPP
 #define AUTO_AIM__SHOOTER_HPP
 
+#include <optional>
 #include <string>
 
 #include "io/command.hpp"
@@ -11,7 +12,10 @@ namespace auto_aim
 class Shooter
 {
 public:
-  Shooter(const std::string & config_path);
+  // 有命令行覆盖值时优先使用；未提供时沿用 YAML，兼容其他旧入口。
+  Shooter(
+    const std::string & config_path,
+    std::optional<bool> auto_fire_override = std::nullopt);
 
   bool shoot(
     const io::Command & command, const auto_aim::Aimer & aimer,

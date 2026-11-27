@@ -14,10 +14,12 @@
 #include "io/camera.hpp"
 #include "io/camera_config.hpp"
 #include "io/gimbal/gimbal.hpp"
+#include "io/gimbal/feedback_time.hpp"
 #ifdef SRM_VISION_WITH_ROS2
 #include "io/ros2/ros2.hpp"
 #endif
 #include "io/usbcamera/usbcamera.hpp"
+#include "tasks/auto_aim/aim_lateral_velocity_filter.hpp"
 #include "tasks/auto_aim/aimer.hpp"
 #include "tasks/auto_aim/planner/planner.hpp"
 #include "tasks/auto_aim/shooter.hpp"
@@ -39,6 +41,8 @@ using namespace std::chrono;
 const std::string keys =
   "{help h usage ? |                     | 输出命令行参数说明}"
   "{debug d          | false               | 启用调试可视化}"
+  "{enable-tx        | false               | 启用云台指令发送，默认关闭}"
+  "{enable-fire      | false               | 启用火控请求，必须同时启用 --enable-tx}"
   "{detection-view   | false               | 仅显示原始检测状态}"
   "{view-camera      | front               | 检测画面: front/left/right}"
   "{@config-path   | configs/sentry.yaml | 位置参数，yaml配置文件路径 }";
@@ -148,24 +152,48 @@ int main(int argc, char * argv[])
     cli.printMessage();
     return 0;
   }
+  if (!cli.check()) {
+    cli.printErrors();
+    return 2;
+  }
+  const auto enable_tx = cli.get<bool>("enable-tx");
+  const auto enable_fire = cli.get<bool>("enable-fire");
+  // 火控位依赖控制 TX，禁止只启用开火而不发送云台指令。
+  if (enable_fire && !enable_tx) {
+    throw std::invalid_argument("--enable-fire requires --enable-tx");
+  }
   auto config_path = cli.get<std::string>(0);
   auto debug = cli.get<bool>("debug");
   auto detection_view = cli.get<bool>("detection-view");
   auto view_camera = cli.get<std::string>("view-camera");
   auto yaml = tools::load(config_path);
-  auto gimbal_command_enabled =
-    yaml["gimbal_command_enabled"] ? yaml["gimbal_command_enabled"].as<bool>() : true;
+  // 两个哨兵入口共用配置弹速，避免跟踪与实际规划使用不同的弹道初速。
+  const bool use_configured_aim_speed = yaml["aim_bullet_speed_mps"].IsDefined();
+  const double configured_aim_speed = use_configured_aim_speed
+      ? yaml["aim_bullet_speed_mps"].as<double>() : 0.0;
+  if (use_configured_aim_speed &&
+      (!std::isfinite(configured_aim_speed) ||
+       configured_aim_speed < 10.0 || configured_aim_speed > 25.0)) {
+      throw std::invalid_argument("Invalid aim_bullet_speed_mps configuration");
+  }
+  const double aim_lateral_velocity_tau_ms = yaml["aim_lateral_velocity_tau_ms"]
+      ? yaml["aim_lateral_velocity_tau_ms"].as<double>() : 0.0;
   // 目标水平距离超过该值(m)时禁止开火，未配置时默认 5m
   auto max_shoot_distance =
     yaml["max_shoot_distance"] ? yaml["max_shoot_distance"].as<double>() : 5.0;
   // 仅用于画面显示未开火原因（与 shooter 内部读的是同一个键）
-  auto auto_fire = yaml["auto_fire"] ? yaml["auto_fire"].as<bool>() : false;
+  const auto auto_fire = enable_fire;
   auto camera_configs = io::load_camera_configs(config_path);
   auto uvc_camera_configs = validate_camera_topology(camera_configs);
+  const auto & front_camera_config =
+    io::camera_config_for_role(camera_configs, "front");
+  const auto serial_send_to_image_offset_us =
+    yaml["serial_send_to_image_microseconds"]
+      ? yaml["serial_send_to_image_microseconds"].as<long long>() : 0LL;
   const auto & view_camera_config = io::camera_config_for_role(camera_configs, view_camera);
 
-  if (!gimbal_command_enabled) {
-    tools::logger()->warn("[Gimbal] Command output disabled by configuration.");
+  if (!enable_tx) {
+    tools::logger()->warn("[Gimbal] Command output disabled; pass --enable-tx=1 to enable.");
   }
 
   auto display_available =
@@ -191,6 +219,7 @@ int main(int argc, char * argv[])
   io::ROS2 ros2;
 #endif
   io::Gimbal gimbal(config_path);
+  if (enable_tx) gimbal.start_periodic_tx();
   io::Camera camera(config_path);
   std::vector<std::unique_ptr<io::USBCamera>> uvc_cameras;
   std::vector<io::USBCamera *> uvc_camera_ptrs;
@@ -205,8 +234,9 @@ int main(int argc, char * argv[])
   auto_aim::Solver solver(config_path);
   auto_aim::Tracker tracker(config_path, solver);
   auto_aim::Aimer aimer(config_path);
+  auto_aim::AimLateralVelocityFilter aim_velocity_filter(aim_lateral_velocity_tau_ms);
   auto_aim::Planner planner(config_path);
-  auto_aim::Shooter shooter(config_path);
+  auto_aim::Shooter shooter(config_path, enable_fire);
 
   omniperception::Decider decider(config_path);
   auto uvc_debug_role =
@@ -239,7 +269,10 @@ int main(int argc, char * argv[])
 
   while (!exiter.exit()) {
     camera.read(img, timestamp);
-    Eigen::Quaterniond q = gimbal.q(timestamp - 1ms);
+    const auto gimbal_pose_query_at = io::gimbal_feedback_query_time(
+      timestamp, front_camera_config.exposure_ms,
+      std::chrono::microseconds{serial_send_to_image_offset_us});
+    Eigen::Quaterniond q = gimbal.q(gimbal_pose_query_at);
     recorder.record(img, q, timestamp);
     /// 自瞄核心逻辑
     solver.set_R_gimbal2world(q);
@@ -363,42 +396,46 @@ int main(int argc, char * argv[])
         planner.reset_tx_yaw();
       } else {
         const auto feedback = gimbal.state();
+        const double aim_bullet_speed = use_configured_aim_speed
+            ? configured_aim_speed : feedback.bullet_speed;
+        auto aim_targets = targets;
+        if (!aim_targets.empty()) {
+          // 仅替换瞄准副本的横向速度，避免选板后短时速度更新被飞行时间放大。
+          aim_targets.front() = aim_velocity_filter.apply(
+              targets.front(), timestamp, tracker.target_generation());
+        }
         command = aimer.aim_with_explicit_speed(
-          targets, timestamp, feedback.bullet_speed);
+          aim_targets, timestamp, aim_bullet_speed);
         if (!targets.empty() && command.control && aimer.debug_aim_point.valid &&
             aimer.debug_aim_point.armor_id >= 0) {
-          auto target = targets.front();
+          // Aimer 与 Planner 使用同一物理板；云台反馈是未来规划的初态。
+          auto target = aim_targets.front();
           const auto planning_time = std::chrono::steady_clock::now();
           target.predict(planning_time);
-          const auto plan = planner.plan(
-            target, feedback.bullet_speed,
+          auto_aim::SwitchPreview switch_preview{};
+          auto plan = planner.plan(
+            target, aim_bullet_speed,
             auto_aim::PlannerState{
               feedback.yaw, feedback.yaw_vel, feedback.pitch, feedback.pitch_vel},
-            aimer.debug_aim_point.armor_id, &aimer);
-          auto command_plan = plan;
-          if (command_plan.diagnostic_valid) {
-            planner.prepare_tx_yaw(
-              command_plan, tracker.target_generation(), aimer.debug_aim_point.armor_id,
-              std::chrono::steady_clock::now());
-          }
-          if (command_plan.diagnostic_valid && command_plan.tx_yaw_valid) {
+            aimer.debug_aim_point.armor_id, &aimer, &switch_preview);
+          const auto_aim::PlannerState planner_state{
+            feedback.yaw, feedback.yaw_vel, feedback.pitch, feedback.pitch_vel};
+          // 发送状态沿真实时间推进；换板角度由预览轨迹交接，不能把目标阶跃直接下发。
+          planner.prepare_control_yaw(
+            plan, tracker.target_generation(), aimer.debug_aim_point.armor_id,
+            planner_state, std::chrono::steady_clock::now(),
+            &switch_preview, planning_time);
+          if (plan.diagnostic_valid && plan.control) {
             command.control = true;
-            command.yaw = command_plan.tx_yaw;
-            command.pitch = command_plan.control
-              ? command_plan.pitch + auto_aim::DT * command_plan.pitch_vel
-              : command_plan.command_target_pitch;
-            planner_fire_allowed = command_plan.control && command_plan.fire;
-            if (command_plan.control) {
-              command_yaw_vel = command_plan.yaw_vel;
-              command_yaw_acc = command_plan.yaw_acc;
-              command_pitch_vel = command_plan.pitch_vel;
-              command_pitch_acc = command_plan.pitch_acc;
-            } else {
-              command_yaw_vel = command_plan.command_target_yaw_vel;
-            }
+            command.yaw = plan.tx_yaw;
+            command.pitch = plan.pitch;
+            planner_fire_allowed = plan.fire;
+            command_yaw_vel = plan.tx_yaw_vel_rad_s;
+            command_yaw_acc = plan.tx_yaw_acc_rad_s2;
+            command_pitch_vel = plan.pitch_vel;
+            command_pitch_acc = plan.pitch_acc;
           } else {
             command = {false, false, feedback.yaw, feedback.pitch};
-            planner.reset_tx_yaw();
           }
         } else {
           command = {false, false, feedback.yaw, feedback.pitch};
@@ -409,7 +446,7 @@ int main(int argc, char * argv[])
 
     /// 发射逻辑
     const bool shooter_allows_fire = shooter.shoot(command, aimer, targets, gimbal_pos);
-    command.shoot = shooter_allows_fire &&
+    command.shoot = enable_fire && shooter_allows_fire &&
       (planner_fire_gate_required
          ? planner_fire_allowed
          : (!locked_turn && current_state != "switching"));
@@ -427,8 +464,8 @@ int main(int argc, char * argv[])
     // ========== 开火状态（画面显示：判定 vs 实际发出） ==========
     FireIndicator fire;
     fire.decision = command.shoot;  // 自瞄判定（已含 5m 闸门）
-    // gimbal.send 里 mode = (control && fire) ? 1 : 0，只有 mode==1 才会下发开火位
-    fire.sent = gimbal_command_enabled && command.control && command.shoot;
+    // 这里只表示视觉侧提交了开火请求；真实串口写入状态由 TX 统计单独记录。
+    fire.sent = enable_tx && command.control && command.shoot;
     fire.distance = target_distance;
     if (command.shoot) {
       fire_decision_seen = true;
@@ -440,7 +477,7 @@ int main(int argc, char * argv[])
 
     fire.detail = fire.decision ? "dec=1" : "dec=0";
     if (fire.distance >= 0) fire.detail += fmt::format(" | dist {:.2f}m", fire.distance);
-    fire.detail += fire.sent ? " | sent=YES(mode1)" : " | sent=no";
+    fire.detail += fire.sent ? " | queued=YES(tx thread)" : " | queued=no";
     if (!fire.decision) {
       if (targets.empty())
         fire.detail += " | no target";
@@ -457,14 +494,14 @@ int main(int argc, char * argv[])
     }
     // ==================================================
 
-    if (gimbal_command_enabled) {
-      // ========== 锁定转向期间传计算出的角速度，而非 0 ==========
+    if (enable_tx) {
+      // 视觉线程只覆盖最新指令；周期 TX 线程按固定节拍读取单槽邮箱，避免帧率决定发送率。
       const double yaw_vel = locked_turn ? locked_yaw_vel : command_yaw_vel;
-      gimbal.send(
-        command.control, command.shoot, command.yaw, yaw_vel,
-        locked_turn ? 0.0 : command_yaw_acc, command.pitch,
-        command_pitch_vel, command_pitch_acc);
-      // ==================================================
+      gimbal.update_latest_command(io::VisionToGimbal{
+        command.control, command.shoot, static_cast<float>(command.yaw),
+        static_cast<float>(yaw_vel), locked_turn ? 0.0F : static_cast<float>(command_yaw_acc),
+        static_cast<float>(command.pitch),
+        static_cast<float>(command_pitch_vel), static_cast<float>(command_pitch_acc)});
     }
 
 #ifdef SRM_VISION_WITH_ROS2
@@ -568,10 +605,26 @@ int main(int argc, char * argv[])
       data["gimbal_yaw"] = gimbal_pos[0] * 57.3;
       data["gimbal_pitch"] = -gimbal_pos[1] * 57.3;
       data["bullet_speed"] = gimbal_state.bullet_speed;
+      data["aim_bullet_speed_mps"] = use_configured_aim_speed
+          ? configured_aim_speed : gimbal_state.bullet_speed;
+      data["aim_bullet_speed_from_config"] = use_configured_aim_speed ? 1 : 0;
+      data["gimbal_command_enabled"] = enable_tx ? 1 : 0;
+      data["enable_fire"] = enable_fire ? 1 : 0;
       data["cmd_control"] = command.control ? 1 : 0;
       data["cmd_yaw"] = command.yaw * 57.3;
       data["cmd_pitch"] = command.pitch * 57.3;
       data["cmd_shoot"] = command.shoot ? 1 : 0;
+      const auto tx_stats = gimbal.tx_stats();
+      data["tx_host_write_rate_hz"] = tx_stats.host_write_rate_hz;
+      data["tx_host_control_write_rate_hz"] = tx_stats.host_control_write_rate_hz;
+      data["tx_host_write_interval_ms"] = tx_stats.host_write_interval_ms;
+      data["vision_command_update_rate_hz"] = tx_stats.vision_command_update_rate_hz;
+      data["tx_command_age_ms"] = tx_stats.command_age_ms;
+      data["tx_last_yaw_deg"] = tx_stats.last_yaw_deg;
+      data["tx_last_pitch_deg"] = tx_stats.last_pitch_deg;
+      data["tx_last_fire_flag"] = tx_stats.last_fire_flag;
+      data["tx_write_failures_total"] = tx_stats.write_failures;
+      data["periodic_tx_enabled"] = tx_stats.periodic_tx_enabled ? 1 : 0;
       plotter->plot(data);
 
       if (show_debug_window) {
