@@ -408,18 +408,17 @@ int main(int argc, char * argv[])
           aim_targets, timestamp, aim_bullet_speed);
         if (!targets.empty() && command.control && aimer.debug_aim_point.valid &&
             aimer.debug_aim_point.armor_id >= 0) {
-          // Aimer 与 Planner 使用同一物理板；云台反馈是未来规划的初态。
+          // Aimer 与 Planner 使用同一物理板；反馈用于 yaw 初态和开火对准。
           auto target = aim_targets.front();
           const auto planning_time = std::chrono::steady_clock::now();
           target.predict(planning_time);
           auto_aim::SwitchPreview switch_preview{};
-          auto plan = planner.plan(
-            target, aim_bullet_speed,
-            auto_aim::PlannerState{
-              feedback.yaw, feedback.yaw_vel, feedback.pitch, feedback.pitch_vel},
-            aimer.debug_aim_point.armor_id, &aimer, &switch_preview);
+          // 串口回传 pitch 使用固件符号；Planner 的 pitch 位置和速度统一转换到轨迹符号。
           const auto_aim::PlannerState planner_state{
-            feedback.yaw, feedback.yaw_vel, feedback.pitch, feedback.pitch_vel};
+            feedback.yaw, feedback.yaw_vel, -feedback.pitch, -feedback.pitch_vel};
+          auto plan = planner.plan(
+            target, aim_bullet_speed, planner_state,
+            aimer.debug_aim_point.armor_id, &aimer, &switch_preview);
           // 发送状态沿真实时间推进；换板角度由预览轨迹交接，不能把目标阶跃直接下发。
           planner.prepare_control_yaw(
             plan, tracker.target_generation(), aimer.debug_aim_point.armor_id,

@@ -12,10 +12,24 @@ extern "C" {
 */
 void backward_pass_grad(TinySolver *solver)
 {
-    for (int i = solver->work->N - 2; i >= 0; i--)
+    const int first_stationary_step =
+        solver->work->first_step_model_enabled ? 1 : 0;
+    for (int i = solver->work->N - 2; i >= first_stationary_step; i--)
     {
         (solver->work->d.col(i)).noalias() = solver->cache->Quu_inv * (solver->work->Bdyn.transpose() * solver->work->p.col(i + 1) + solver->work->r.col(i) + solver->cache->BPf);
         (solver->work->p.col(i)).noalias() = solver->work->q.col(i) + solver->cache->AmBKt.lazyProduct(solver->work->p.col(i + 1)) - (solver->cache->Kinf.transpose()).lazyProduct(solver->work->r.col(i)) + solver->cache->APf; 
+    }
+    if (solver->work->first_step_model_enabled) {
+        // 首步单独使用实际 dt 的 Riccati 项，后续列继续使用固定 10 ms 缓存。
+        (solver->work->d.col(0)).noalias() =
+            solver->work->first_step_Quu_inv *
+            (solver->work->first_step_Bdyn.transpose() * solver->work->p.col(1) +
+             solver->work->r.col(0) + solver->work->first_step_BPf);
+        (solver->work->p.col(0)).noalias() =
+            solver->work->q.col(0) +
+            solver->work->first_step_AmBKt * solver->work->p.col(1) -
+            solver->work->first_step_Kinf.transpose() * solver->work->r.col(0) +
+            solver->work->first_step_APf;
     }
 }
 
@@ -24,7 +38,19 @@ void backward_pass_grad(TinySolver *solver)
 */
 void forward_pass(TinySolver *solver)
 {
-    for (int i = 0; i < solver->work->N - 1; i++)
+    int first_step = 0;
+    if (solver->work->first_step_model_enabled) {
+        // 先按真实帧间隔推进 x0→x1，再从 x1 开始走固定 10 ms 预测网格。
+        (solver->work->u.col(0)).noalias() =
+            -solver->work->first_step_Kinf.lazyProduct(solver->work->x.col(0)) -
+            solver->work->d.col(0);
+        (solver->work->x.col(1)).noalias() =
+            solver->work->first_step_Adyn.lazyProduct(solver->work->x.col(0)) +
+            solver->work->first_step_Bdyn.lazyProduct(solver->work->u.col(0)) +
+            solver->work->fdyn;
+        first_step = 1;
+    }
+    for (int i = first_step; i < solver->work->N - 1; i++)
     {
         (solver->work->u.col(i)).noalias() = -solver->cache->Kinf.lazyProduct(solver->work->x.col(i)) - solver->work->d.col(i);
         (solver->work->x.col(i + 1)).noalias() = solver->work->Adyn.lazyProduct(solver->work->x.col(i)) + solver->work->Bdyn.lazyProduct(solver->work->u.col(i)) + solver->work->fdyn;
@@ -359,6 +385,18 @@ int solve(TinySolver *solver)
         // Store previous values for next iteration
         z_prev = solver->work->znew;
         v_prev = solver->work->vnew;
+
+        // 逐轮计算并记录收敛残差；该回调只读状态，不参与优化更新。
+        if (solver->iteration_callback) {
+            const auto &work = *solver->work;
+            solver->iteration_callback(
+                work.iter,
+                (work.x - work.vnew).cwiseAbs().maxCoeff(),
+                (work.u - work.znew).cwiseAbs().maxCoeff(),
+                (work.v - work.vnew).cwiseAbs().maxCoeff() * solver->cache->rho,
+                (work.z - work.znew).cwiseAbs().maxCoeff() * solver->cache->rho,
+                solver->iteration_context);
+        }
 
         // Check for whether cost is minimized by calculating residuals
         if (termination_condition(solver)) {

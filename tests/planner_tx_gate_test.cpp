@@ -146,6 +146,129 @@ void test_committed_preview_crosses_armor_switch()
         "new armor may fire only after the continuous settling segment reaches its target");
 }
 
+// 固定时钟与板号序列，分别验证扩大窗口、锚定过渡及速度权重只在离线选项生效。
+void test_offline_replay_variants()
+{
+    auto_aim::SwitchPreview preview{};
+    preview.valid = true;
+    preview.switch_step = 12;
+    preview.switch_id = 1;
+    for (int index = 0; index < auto_aim::HORIZON; ++index) {
+        preview.armor_id[static_cast<std::size_t>(index)] = index < 12 ? 0 : 1;
+        preview.yaw_rad[static_cast<std::size_t>(index)] =
+            index < 12 ? 0.0 : 5.0 * kRadPerDegree;
+        preview.yaw_vel_rad_s[static_cast<std::size_t>(index)] = 0.0;
+    }
+
+    auto_aim::TxReplayOptions original_options;
+    original_options.preview_window_steps = 10;
+    auto_aim::Planner original("configs/sentry_srm.yaml", original_options);
+    prepare(original, 0, 0.0, 0, 1, &preview);
+    prepare(original, 10, 0.0, 0, 1, &preview);
+    require(prepare(original, 20, 0.0, 0, 1, &preview).tx_timeline_phase == 0,
+        "A must retain the 100 ms preview window");
+
+    auto_aim::SwitchPreview configured_preview = preview;
+    configured_preview.switch_step = 8;
+    for (int index = 0; index < auto_aim::HORIZON; ++index) {
+        configured_preview.armor_id[static_cast<std::size_t>(index)] =
+            index < 8 ? 0 : 1;
+        configured_preview.yaw_rad[static_cast<std::size_t>(index)] =
+            index < 8 ? 0.0 : 5.0 * kRadPerDegree;
+    }
+    auto_aim::Planner configured("configs/sentry_srm.yaml");
+    prepare(configured, 0, 0.0, 0, 1, &configured_preview);
+    prepare(configured, 10, 0.0, 0, 1, &configured_preview);
+    require(prepare(configured, 20, 0.0, 0, 1, &configured_preview)
+          .tx_timeline_phase == 1,
+        "the configured eight-step preview must commit");
+
+    auto_aim::SwitchPreview early_preview = preview;
+    early_preview.switch_step = 5;
+    for (int index = 0; index < auto_aim::HORIZON; ++index) {
+        early_preview.armor_id[static_cast<std::size_t>(index)] =
+            index < 5 ? 0 : 1;
+        early_preview.yaw_rad[static_cast<std::size_t>(index)] =
+            index < 5 ? 0.0 : 5.0 * kRadPerDegree;
+    }
+    auto_aim::TxReplayOptions five_step_options;
+    five_step_options.preview_window_steps = 5;
+    auto_aim::Planner five_step("configs/sentry_srm.yaml", five_step_options);
+    prepare(five_step, 0, 0.0, 0, 1, &early_preview);
+    prepare(five_step, 10, 0.0, 0, 1, &early_preview);
+    require(prepare(five_step, 20, 0.0, 0, 1, &early_preview).tx_timeline_phase == 1,
+        "a five-step timing option must commit a five-step preview");
+
+    auto_aim::TxReplayOptions b_options;
+    b_options.preview_window_steps = 14;
+    b_options.yaw_velocity_weight = 0.0;
+    auto_aim::Planner wider("configs/sentry_srm.yaml", b_options);
+    prepare(wider, 0, 0.0, 0, 1, &preview);
+    prepare(wider, 10, 0.0, 0, 1, &preview);
+    const auto b = prepare(wider, 20, 0.0, 0, 1, &preview);
+    require(b.tx_timeline_phase == 1 && !b.tx_blend_active,
+        "B must commit the wider preview without blending");
+
+    b_options.blend_duration_ms = 120.0;
+    auto_aim::Planner blended("configs/sentry_srm.yaml", b_options);
+    prepare(blended, 0, 0.0, 0, 1, &preview);
+    prepare(blended, 10, 0.0, 0, 1, &preview);
+    const auto c = prepare(blended, 20, 0.0, 0, 1, &preview);
+    require(c.tx_timeline_phase == 1 && c.tx_blend_active,
+        "C must enter the anchored blend");
+    require(std::abs(degrees(c.tx_reference_yaw_rad)) < 1e-6,
+        "C reference must start from the confirmed TX angle");
+    require(std::abs(c.tx_blend_duration_ms - 90.0) < 1e-6,
+        "C must shorten the actual blend to the available preview time");
+    require(prepare(blended, 30, 0.0, 0, 1, &preview).tx_blend_active,
+        "C must retain the frozen reference after confirmation");
+
+    b_options.yaw_velocity_weight = 5000.0;
+    auto_aim::Planner weighted("configs/sentry_srm.yaml", b_options);
+    prepare(weighted, 0, 0.0, 0, 1, &preview);
+    prepare(weighted, 10, 0.0, 0, 1, &preview);
+    const auto d = prepare(weighted, 20, 0.0, 0, 1, &preview);
+    require(d.tx_blend_active && d.tx_mpc_action_finite,
+        "D must keep the same blend with a finite weighted TX action");
+}
+
+void test_planner_solver_layout_modes()
+{
+    auto_aim::Planner three_solver("configs/sentry_srm.yaml");
+    require(three_solver.mode() == auto_aim::PlannerMode::three_solver,
+        "the default Planner layout must remain three_solver");
+    require(three_solver.has_main_yaw_solver() &&
+            three_solver.has_tx_yaw_solver() && three_solver.has_pitch_solver(),
+        "three_solver must allocate all three MPC solvers");
+
+    auto_aim::Planner tx_pitch_only(
+        "configs/sentry_srm.yaml", {}, auto_aim::PlannerMode::tx_pitch_only);
+    require(tx_pitch_only.mode() == auto_aim::PlannerMode::tx_pitch_only,
+        "the explicit two-solver layout must be retained");
+    require(!tx_pitch_only.has_main_yaw_solver() &&
+            tx_pitch_only.has_tx_yaw_solver() && tx_pitch_only.has_pitch_solver(),
+        "tx_pitch_only must allocate only TX Yaw and Pitch solvers");
+
+    bool legacy_config_rejected = false;
+    try {
+        auto_aim::Planner invalid(
+            "configs/sentry.yaml", {}, auto_aim::PlannerMode::tx_pitch_only);
+    } catch (const std::invalid_argument &) {
+        legacy_config_rejected = true;
+    }
+    require(legacy_config_rejected,
+        "tx_pitch_only must reject configs without switch-preview TX MPC");
+
+    bool yaw_trace_rejected = false;
+    try {
+        tx_pitch_only.set_main_mpc_iteration_trace_enabled(true);
+    } catch (const std::logic_error &) {
+        yaw_trace_rejected = true;
+    }
+    require(yaw_trace_rejected,
+        "main Yaw tracing must report that its solver is absent");
+}
+
 void test_opposite_direction_and_legacy_config()
 {
     auto_aim::Planner follow("configs/sentry_srm.yaml");
@@ -178,6 +301,8 @@ int main()
 {
     test_single_frame_and_continuous_follow();
     test_committed_preview_crosses_armor_switch();
+    test_offline_replay_variants();
+    test_planner_solver_layout_modes();
     test_opposite_direction_and_legacy_config();
     return 0;
 }

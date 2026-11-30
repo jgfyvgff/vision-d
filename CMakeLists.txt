@@ -79,6 +79,9 @@ target_link_libraries(auto_aim_model_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_
 add_test(NAME auto_aim_model_test COMMAND auto_aim_model_test)
 set_tests_properties(auto_aim_model_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
+add_executable(frame_sequence_gap_test tests/frame_sequence_gap_test.cpp)
+add_test(NAME frame_sequence_gap_test COMMAND frame_sequence_gap_test)
+
 add_executable(auto_aim_test tests/auto_aim_test.cpp)
 add_executable(auto_buff_test tests/auto_buff_test.cpp)
 add_executable(camera_detect_test tests/camera_detect_test.cpp)

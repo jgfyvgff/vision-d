@@ -32,6 +32,8 @@ int tiny_setup(TinySolver** solverp,
     solver->cache = cache;
     solver->settings = settings;
     solver->work = work;
+    solver->iteration_callback = nullptr;
+    solver->iteration_context = nullptr;
 
     *solverp = solver;
 
@@ -48,6 +50,7 @@ int tiny_setup(TinySolver** solverp,
     work->nx = nx;
     work->nu = nu;
     work->N = N;
+    work->first_step_model_enabled = 0;
 
     // Make sure arguments are the correct shapes
     int status = 0;
@@ -122,8 +125,9 @@ int tiny_setup(TinySolver** solverp,
     work->status = 0;
     work->iter = 0;
 
-    // Initialize cache
-    status = tiny_precompute_and_set_cache(cache, Adyn, Bdyn, fdyn, work->Q.asDiagonal(), work->R.asDiagonal(), nx, nu, rho, verbose);
+    // Workspace 已存储 Q/R + rho；缓存接口接收原始代价，并在内部加一次 rho。
+    status = tiny_precompute_and_set_cache(
+        cache, Adyn, Bdyn, fdyn, Q, R, nx, nu, rho, verbose);
     if (status) {
         return status;
     }
@@ -322,6 +326,14 @@ int tiny_solve(TinySolver* solver) {
     return solve(solver);
 }
 
+void tiny_set_iteration_callback(
+    TinySolver *solver, TinyIterationCallback callback, void *context)
+{
+    if (!solver) return;
+    solver->iteration_callback = callback;
+    solver->iteration_context = context;
+}
+
 int tiny_update_settings(TinySettings* settings, tinytype abs_pri_tol, tinytype abs_dua_tol,
                     int max_iter, int check_termination, 
                     int en_state_bound, int en_input_bound,
@@ -381,6 +393,39 @@ int tiny_set_x0(TinySolver* solver, tinyVector x0) {
         perror("Error in tiny_set_x0: x0 is not the correct length");
     }
     solver->work->x.col(0) = x0;
+    return 0;
+}
+
+int tiny_set_first_step_model(TinySolver* solver, tinyMatrix Adyn, tinyMatrix Bdyn) {
+    if (!solver) {
+        std::cout << "Error in tiny_set_first_step_model: solver is nullptr" << std::endl;
+        return 1;
+    }
+    auto * work = solver->work;
+    const auto * cache = solver->cache;
+    int status = 0;
+    status |= check_dimension("First-step state matrix (A)", "rows", Adyn.rows(), work->nx);
+    status |= check_dimension("First-step state matrix (A)", "columns", Adyn.cols(), work->nx);
+    status |= check_dimension("First-step input matrix (B)", "rows", Bdyn.rows(), work->nx);
+    status |= check_dimension("First-step input matrix (B)", "columns", Bdyn.cols(), work->nu);
+    if (status != 0 || !Adyn.allFinite() || !Bdyn.allFinite()) return 1;
+
+    // 用固定后续模型的 Pinf 作首步 cost-to-go，保持后续 10 ms 网格不变。
+    const tinyMatrix & P = cache->Pinf;
+    tinyMatrix Quu = work->R.asDiagonal();
+    Quu.noalias() += Bdyn.transpose() * P * Bdyn;
+    const tinyMatrix Quu_inv = Quu.inverse();
+    if (!Quu_inv.allFinite()) return 1;
+
+    work->first_step_Adyn = Adyn;
+    work->first_step_Bdyn = Bdyn;
+    work->first_step_Quu_inv = Quu_inv;
+    work->first_step_Kinf = Quu_inv * Bdyn.transpose() * P * Adyn;
+    work->first_step_AmBKt =
+        (Adyn - Bdyn * work->first_step_Kinf).transpose();
+    work->first_step_APf = work->first_step_AmBKt * P * work->fdyn;
+    work->first_step_BPf = Bdyn.transpose() * P * work->fdyn;
+    work->first_step_model_enabled = 1;
     return 0;
 }
 

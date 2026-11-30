@@ -36,6 +36,7 @@
 #include "tasks/auto_aim/tracker.hpp"
 #include "tasks/auto_aim/yolo.hpp"
 #include "tools/exiter.hpp"
+#include "tools/frame_sequence_gap.hpp"
 #include "tools/img_tools.hpp"
 #include "tools/jsonl_recorder.hpp"
 #include "tools/logger.hpp"
@@ -107,6 +108,7 @@ const std::string keys =
   "{show           | false     | 显示检测框和预测装甲板}"
   "{enable-tx      | false     | 启用云台指令发送，默认关闭}"
   "{enable-fire    | false     | 启用火控请求，必须同时启用 --enable-tx}"
+  "{planner-mode   | three_solver | Planner 布局：three_solver 或 tx_pitch_only；后者仅禁火真机验证}"
   "{gimbal-sweep   | false     | 禁火执行正弦扫动和 5 度 yaw 阶跃}"
   "{gimbal-sweep-yaw-amplitude-deg | 2.0 | 扫动 yaw 振幅，最大 3 度}"
   "{gimbal-sweep-pitch-amplitude-deg | 1.0 | 扫动 pitch 振幅，最大 2 度}"
@@ -145,6 +147,7 @@ public:
     std::uint64_t captured_frames = 0;
     std::uint64_t capture_queue_drops = 0;
     std::uint64_t result_queue_drops = 0;
+    std::uint64_t known_drop_skips = 0;
     std::uint64_t reorder_skips = 0;
     std::uint64_t late_result_drops = 0;
     std::uint64_t timestamp_order_drops = 0;
@@ -234,13 +237,48 @@ public:
         return true;
       }
 
+      const auto pending_sequence = input_frames_.empty()
+        ? std::optional<std::uint64_t>{}
+        : std::optional<std::uint64_t>{input_frames_.front().sequence};
+      const auto in_flight = in_flight_frames_.lower_bound(next_expected_sequence_);
+      const auto in_flight_sequence = in_flight == in_flight_frames_.end()
+        ? std::optional<std::uint64_t>{}
+        : std::optional<std::uint64_t>{in_flight->first};
+      const auto next_completed = completed_frames_.lower_bound(next_expected_sequence_);
+      const auto completed_sequence = next_completed == completed_frames_.end()
+        ? std::optional<std::uint64_t>{}
+        : std::optional<std::uint64_t>{next_completed->first};
+      const auto known_drops = tools::known_dropped_prefix(
+        next_expected_sequence_, latest_captured_sequence_, pending_sequence,
+        in_flight_sequence, completed_sequence);
+      if (known_drops > 0) {
+        // 队列已淘汰的帧没有等待价值；只对仍在推理中的缺口执行有界重排等待。
+        stats_.known_drop_skips += known_drops;
+        next_expected_sequence_ += known_drops;
+        gap_wait_started_at_.reset();
+        continue;
+      }
+
       if (!completed_frames_.empty()) {
         const auto earliest = completed_frames_.begin();
         if (!gap_wait_started_at_) gap_wait_started_at_ = std::chrono::steady_clock::now();
         const auto gap_deadline = *gap_wait_started_at_ + reorder_wait_;
         const bool workers_done = finished_workers_ == inference_threads_.size();
         if (workers_done || std::chrono::steady_clock::now() >= gap_deadline) {
-          stats_.reorder_skips += earliest->first - next_expected_sequence_;
+          // 等待超时后，仍在推理的帧记为重排超时；已淘汰的帧归入已知丢弃。
+          const auto gap_size = earliest->first - next_expected_sequence_;
+          std::uint64_t active_count = pending_sequence &&
+            *pending_sequence >= next_expected_sequence_ &&
+            *pending_sequence < earliest->first ? 1 : 0;
+          for (auto it = in_flight_frames_.lower_bound(next_expected_sequence_);
+               it != in_flight_frames_.end() && it->first < earliest->first; ++it) {
+            ++active_count;
+          }
+          stats_.reorder_skips += active_count;
+          stats_.known_drop_skips += gap_size - active_count;
+          if (pending_sequence && *pending_sequence < earliest->first) {
+            input_frames_.pop_front();
+          }
           next_expected_sequence_ = earliest->first;
           gap_wait_started_at_.reset();
           continue;
@@ -250,11 +288,31 @@ public:
         continue;
       }
 
+      const auto expected_in_flight = in_flight_frames_.find(next_expected_sequence_);
+      const auto active_timestamp = expected_in_flight != in_flight_frames_.end()
+        ? std::optional<std::chrono::steady_clock::time_point>{expected_in_flight->second}
+        : pending_sequence && *pending_sequence == next_expected_sequence_
+          ? std::optional<std::chrono::steady_clock::time_point>{input_frames_.front().timestamp}
+          : std::optional<std::chrono::steady_clock::time_point>{};
+      if (active_timestamp &&
+          std::chrono::steady_clock::now() - *active_timestamp > MAX_FRAME_AGE) {
+        // 没有后续结果时也要给卡住的推理设终点，迟到结果随后按旧序号丢弃。
+        if (pending_sequence && *pending_sequence == next_expected_sequence_) {
+          input_frames_.pop_front();
+        }
+        ++stats_.reorder_skips;
+        ++next_expected_sequence_;
+        gap_wait_started_at_.reset();
+        continue;
+      }
+
       const bool all_done = capture_finished_ &&
         finished_workers_ == inference_threads_.size() && input_frames_.empty();
       if (all_done || failure_) return false;
       if (std::chrono::steady_clock::now() >= caller_deadline) return false;
-      result_ready_.wait_until(lock, caller_deadline);
+      const auto active_deadline = active_timestamp
+        ? *active_timestamp + MAX_FRAME_AGE : caller_deadline;
+      result_ready_.wait_until(lock, std::min(caller_deadline, active_deadline));
     }
   }
 
@@ -320,6 +378,7 @@ private:
           std::lock_guard<std::mutex> lock(mutex_);
           if (stop_requested_.load()) break;
           ++stats_.captured_frames;
+          latest_captured_sequence_ = frame.sequence;
           if (input_frames_.size() >= INPUT_QUEUE_CAPACITY) {
             input_frames_.pop_front();
             ++stats_.capture_queue_drops;
@@ -327,6 +386,7 @@ private:
           input_frames_.push_back(std::move(frame));
         }
         input_ready_.notify_one();
+        result_ready_.notify_all();
       }
     } catch (...) {
       record_failure(std::current_exception());
@@ -353,6 +413,7 @@ private:
           if (input_frames_.empty() && (stop_requested_.load() || capture_finished_)) break;
           frame = std::move(input_frames_.front());
           input_frames_.pop_front();
+          in_flight_frames_.emplace(frame.sequence, frame.timestamp);
           frame.inference_started_at = std::chrono::steady_clock::now();
           frame.inference_queue_wait = frame.inference_started_at - frame.queued_at;
         }
@@ -368,6 +429,7 @@ private:
 
         {
           std::lock_guard<std::mutex> lock(mutex_);
+          in_flight_frames_.erase(frame.sequence);
           if (frame.sequence < next_expected_sequence_) {
             ++stats_.late_result_drops;
           } else {
@@ -398,7 +460,10 @@ private:
   std::condition_variable input_ready_;
   std::condition_variable result_ready_;
   std::deque<CapturedFrame> input_frames_;
+  // 运行中的序号至多等于 Worker 数；与输入和完成队列一起判定缺口是否已被淘汰。
+  std::map<std::uint64_t, std::chrono::steady_clock::time_point> in_flight_frames_;
   std::map<std::uint64_t, CapturedFrame> completed_frames_;
+  std::uint64_t latest_captured_sequence_ = 0;
   std::optional<std::chrono::steady_clock::time_point> gap_wait_started_at_;
   std::optional<std::chrono::steady_clock::time_point> last_delivered_timestamp_;
   std::atomic<bool> stop_requested_{false};
@@ -646,6 +711,19 @@ int run(int argc, char * argv[])
   }
   const auto enable_tx = cli.get<bool>("enable-tx");
   const auto enable_fire = cli.get<bool>("enable-fire");
+  const auto planner_mode_name = cli.get<std::string>("planner-mode");
+  const bool planner_tx_yaw_solver_enabled =
+    yaml["planner_switch_preview_tx_enabled"].IsDefined() &&
+    yaml["planner_switch_preview_tx_enabled"].as<bool>();
+  auto_aim::PlannerMode planner_mode;
+  if (planner_mode_name == "three_solver") {
+    planner_mode = auto_aim::PlannerMode::three_solver;
+  } else if (planner_mode_name == "tx_pitch_only") {
+    planner_mode = auto_aim::PlannerMode::tx_pitch_only;
+  } else {
+    throw std::invalid_argument(
+      "--planner-mode must be three_solver or tx_pitch_only");
+  }
   const auto gimbal_sweep = cli.get<bool>("gimbal-sweep");
   const auto sweep_yaw_amplitude_deg =
     cli.get<double>("gimbal-sweep-yaw-amplitude-deg");
@@ -658,6 +736,18 @@ int run(int argc, char * argv[])
   // 火控位依赖控制 TX，禁止只启用开火而不发送云台指令。
   if (enable_fire && !enable_tx) {
     throw std::invalid_argument("--enable-fire requires --enable-tx");
+  }
+  // 两求解器目前只开放禁火验证，并要求保留逐帧反馈与命令日志。
+  if (planner_mode == auto_aim::PlannerMode::tx_pitch_only) {
+    if (!enable_tx) {
+      throw std::invalid_argument("tx_pitch_only requires --enable-tx=1");
+    }
+    if (enable_fire) {
+      throw std::invalid_argument("tx_pitch_only requires --enable-fire=0");
+    }
+    if (debug_jsonl_path.empty()) {
+      throw std::invalid_argument("tx_pitch_only requires --debug-jsonl");
+    }
   }
   if (gimbal_sweep) {
     if (!enable_tx) {
@@ -746,6 +836,11 @@ int run(int argc, char * argv[])
       {"serial_send_to_image_microseconds", serial_send_to_image_offset_us},
       {"enable_tx", enable_tx},
       {"enable_fire", enable_fire},
+      {"planner_mode", planner_mode_name},
+      {"planner_main_yaw_solver_allocated",
+        planner_mode == auto_aim::PlannerMode::three_solver},
+      {"planner_tx_yaw_solver_allocated", planner_tx_yaw_solver_enabled},
+      {"planner_pitch_solver_allocated", true},
       {"gimbal_sweep_enabled", gimbal_sweep},
       {"gimbal_sweep_yaw_amplitude_deg", sweep_yaw_amplitude_deg},
       {"gimbal_sweep_pitch_amplitude_deg", sweep_pitch_amplitude_deg},
@@ -815,7 +910,13 @@ int run(int argc, char * argv[])
   }
   auto_aim::Aimer aimer(config_path);
   auto_aim::AimLateralVelocityFilter aim_velocity_filter(aim_lateral_velocity_tau_ms);
-  auto_aim::Planner planner(config_path);
+  auto_aim::Planner planner(config_path, {}, planner_mode);
+  if (planner.mode() != planner_mode ||
+      planner.has_main_yaw_solver() !=
+        (planner_mode == auto_aim::PlannerMode::three_solver) ||
+      !planner.has_tx_yaw_solver() || !planner.has_pitch_solver()) {
+    throw std::logic_error("Planner solver allocation does not match --planner-mode");
+  }
   auto_aim::Shooter shooter(config_path, enable_fire);
   FrameCaptureWorker capture(
     config_path, static_cast<std::size_t>(infer_worker_count), infer_mode, reorder_wait);
@@ -840,6 +941,9 @@ int run(int argc, char * argv[])
   std::vector<double> capture_to_command_ready_ms;
   std::vector<double> capture_to_tx_return_ms;
   std::vector<double> feedback_bracket_ms_samples;
+  std::vector<double> telemetry_build_duration_ms;
+  std::vector<double> plotter_call_duration_ms;
+  std::vector<double> jsonl_enqueue_duration_ms;
   std::uint64_t tracker_update_count = 0;
   while (!exiter.exit()) {
     if (gimbal_sweep && sweep_started_at) {
@@ -903,6 +1007,7 @@ int run(int argc, char * argv[])
       const bool record_jsonl = jsonl && jsonl->enabled();
       if (plotter || record_jsonl) {
         const auto pipeline_stats = capture.stats();
+        const auto telemetry_build_started_at = std::chrono::steady_clock::now();
         nlohmann::json data{
           {"event", "skip"},
           {"frame", frame.sequence},
@@ -914,6 +1019,8 @@ int run(int argc, char * argv[])
             ? "no_fresh_feedback_bracket" : "stale_before_tracking"},
           {"detected_armor_count", frame.armors.size()},
           {"detected_lightbar_count", frame.lightbars.size()},
+          {"pipeline_frame_status", frame.armors.empty() && frame.lightbars.empty()
+            ? "no_detection" : "detected"},
           {"latency_armor_detection_ms", duration_ms(frame.armor_detection_duration)},
           {"latency_lightbar_detection_ms", duration_ms(frame.lightbar_detection_duration)},
           {"latency_pipeline_backpressure_ms", 0.0},
@@ -923,6 +1030,7 @@ int run(int argc, char * argv[])
           {"latency_pipeline_queue_wait_ms", duration_ms(frame.result_queue_wait)},
           {"pipeline_capture_queue_drops", pipeline_stats.capture_queue_drops},
           {"pipeline_result_queue_drops", pipeline_stats.result_queue_drops},
+          {"pipeline_known_drop_skips", pipeline_stats.known_drop_skips},
           {"pipeline_reorder_skips", pipeline_stats.reorder_skips},
           {"latency_feedback_wait_ms", duration_ms(feedback_wait_duration)},
           {"tx_command_sent", hold_sent},
@@ -938,7 +1046,10 @@ int run(int argc, char * argv[])
             data["wire_trace_events"].push_back(wire_event_json(event));
           }
         }
+        telemetry_build_duration_ms.push_back(duration_ms(
+          std::chrono::steady_clock::now() - telemetry_build_started_at));
         if (plotter) {
+          const auto plotter_started_at = std::chrono::steady_clock::now();
           nlohmann::json curves = nlohmann::json::object();
           for (auto it = data.cbegin(); it != data.cend(); ++it) {
             if (it.key().find("_steady_ns") != std::string::npos) continue;
@@ -949,8 +1060,15 @@ int run(int argc, char * argv[])
             }
           }
           plotter->plot(curves);
+          plotter_call_duration_ms.push_back(duration_ms(
+            std::chrono::steady_clock::now() - plotter_started_at));
         }
-        if (record_jsonl) jsonl->write(data);
+        if (record_jsonl) {
+          const auto enqueue_started_at = std::chrono::steady_clock::now();
+          jsonl->write(std::move(data));
+          jsonl_enqueue_duration_ms.push_back(duration_ms(
+            std::chrono::steady_clock::now() - enqueue_started_at));
+        }
       }
       if (gimbal_sweep) {
         sweep_stop_reason = valid_age_at_start
@@ -1069,6 +1187,7 @@ int run(int argc, char * argv[])
     auto_aim::Plan plan{};
     auto_aim::SwitchPreview switch_preview{};
     std::int64_t planner_start_steady_ns = 0;
+    std::int64_t planner_tx_prepare_steady_ns = 0;
     std::optional<int> selected_armor_id;
     bool aimer_called = false;
     bool planner_attempted = false;
@@ -1102,24 +1221,26 @@ int run(int argc, char * argv[])
       if (aimer_command.control && aimer.debug_aim_point.valid &&
           aimer.debug_aim_point.armor_id >= 0) {
         selected_armor_id = aimer.debug_aim_point.armor_id;
-        // 回放与实机共用物理初态及 Aimer 板号，避免预测窗口中途换板污染初态。
+        // 回放与实机共用 yaw 反馈初态及 Aimer 板号；pitch 从目标轨迹起算。
         auto target = aim_targets.front();
         const auto planner_start = std::chrono::steady_clock::now();
         planner_start_steady_ns = steady_ns(planner_start);
         target.predict(planner_start);
+        // 串口回传 pitch 使用固件符号；Planner 的 pitch 位置和速度统一转换到轨迹符号。
+        const auto planner_state = auto_aim::PlannerState{
+          gimbal_state.yaw, gimbal_state.yaw_vel,
+          -gimbal_state.pitch, -gimbal_state.pitch_vel};
         plan = planner.plan(
-          target, aim_bullet_speed,
-          auto_aim::PlannerState{
-            gimbal_state.yaw, gimbal_state.yaw_vel,
-            gimbal_state.pitch, gimbal_state.pitch_vel},
+          target, aim_bullet_speed, planner_state,
           *selected_armor_id, &aimer, &switch_preview);
+        // TX 回放使用同一个准备时刻，避免用整段 Planner 耗时近似求解起点。
+        const auto tx_prepare_time = std::chrono::steady_clock::now();
+        planner_tx_prepare_steady_ns = steady_ns(tx_prepare_time);
         // 诊断 MPC 与最终发送状态分开记录；开火门必须检查最后一条发送曲线。
         planner.prepare_control_yaw(
           plan, tracker.target_generation(), *selected_armor_id,
-          auto_aim::PlannerState{
-            gimbal_state.yaw, gimbal_state.yaw_vel,
-            gimbal_state.pitch, gimbal_state.pitch_vel},
-          std::chrono::steady_clock::now(), &switch_preview, planner_start);
+          planner_state,
+          tx_prepare_time, &switch_preview, planner_start);
         planner_attempted = true;
         planner_duration = std::chrono::steady_clock::now() - planner_start;
         if (plan.diagnostic_valid && plan.control) {
@@ -1248,6 +1369,7 @@ int run(int argc, char * argv[])
 
     if (plotter || (jsonl && jsonl->enabled())) {
       const auto pipeline_stats = capture.stats();
+      const auto telemetry_build_started_at = std::chrono::steady_clock::now();
       nlohmann::json data;
       data["frame"] = frame.sequence;
       add_video_record_fields(data, video_recorder != nullptr, video_submission);
@@ -1255,6 +1377,7 @@ int run(int argc, char * argv[])
       data["skip_reason_code"] = 0;
       data["pipeline_capture_queue_drops"] = pipeline_stats.capture_queue_drops;
       data["pipeline_result_queue_drops"] = pipeline_stats.result_queue_drops;
+      data["pipeline_known_drop_skips"] = pipeline_stats.known_drop_skips;
       data["pipeline_reorder_skips"] = pipeline_stats.reorder_skips;
       data["pipeline_late_result_drops"] = pipeline_stats.late_result_drops;
       data["pipeline_timestamp_order_drops"] = pipeline_stats.timestamp_order_drops;
@@ -1262,6 +1385,8 @@ int run(int argc, char * argv[])
       data["detection_count"] = armors.size();
       data["detected_armor_count"] = detected_armor_count;
       data["detected_lightbar_count"] = detected_lightbar_count;
+      data["pipeline_frame_status"] = detected_armor_count == 0 &&
+        detected_lightbar_count == 0 ? "no_detection" : "detected";
       data["target_count"] = targets.size();
       data["gimbal_command_enabled"] = enable_tx ? 1 : 0;
       data["enable_fire"] = enable_fire ? 1 : 0;
@@ -1324,6 +1449,9 @@ int run(int argc, char * argv[])
       data["planner_control"] = plan.control ? 1 : 0;
       data["planner_fire"] = plan.fire ? 1 : 0;
       data["planner_solver_converged"] = plan.solver_converged ? 1 : 0;
+      data["planner_mode"] = planner_mode_name;
+      data["planner_main_yaw_solver_present"] = plan.main_yaw_solver_present;
+      data["planner_main_yaw_solver_skipped"] = plan.main_yaw_solver_skipped;
       data["planner_yaw_solver_iterations"] = plan.yaw_solver_iterations;
       data["planner_pitch_solver_iterations"] = plan.pitch_solver_iterations;
       data["planner_preview_switch_step"] = plan.preview_switch_step;
@@ -1611,6 +1739,8 @@ int run(int argc, char * argv[])
         data["planner_diagnostic_valid"] = plan.diagnostic_valid;
         data["planner_status"] = !planner_attempted ? "not_run" :
           !plan.diagnostic_valid ? "invalid" :
+          planner_mode == auto_aim::PlannerMode::tx_pitch_only
+            ? "tx_pitch_only_main_yaw_skipped" :
           plan.solver_converged ? "ok" : "unconverged_reference";
         data["planner_yaw_solver_status"] = plan.yaw_solver_status;
         data["planner_pitch_solver_status"] = plan.pitch_solver_status;
@@ -1655,6 +1785,8 @@ int run(int argc, char * argv[])
         if (record_jsonl) {
           data["planner_start_steady_ns"] = planner_start_steady_ns > 0
             ? nlohmann::json(planner_start_steady_ns) : nlohmann::json(nullptr);
+          data["planner_tx_prepare_steady_ns"] = planner_tx_prepare_steady_ns > 0
+            ? nlohmann::json(planner_tx_prepare_steady_ns) : nlohmann::json(nullptr);
           data["planner_preview_valid"] = switch_preview.valid;
           data["planner_preview_step_dt_ms"] = auto_aim::DT * 1000.0;
           data["planner_preview_base_offset_ms"] = switch_preview.valid
@@ -1715,7 +1847,10 @@ int run(int argc, char * argv[])
           }
         }
         data["wire_events_dropped"] = gimbal.dropped_wire_events();
+        telemetry_build_duration_ms.push_back(duration_ms(
+          std::chrono::steady_clock::now() - telemetry_build_started_at));
         if (plotter) {
+          const auto plotter_started_at = std::chrono::steady_clock::now();
           nlohmann::json curves = nlohmann::json::object();
           for (auto it = data.cbegin(); it != data.cend(); ++it) {
             // 纳秒绝对时间不适合作为曲线；字符串和结构化字段仍保留在 JSONL。
@@ -1727,8 +1862,15 @@ int run(int argc, char * argv[])
             }
           }
           plotter->plot(curves);
+          plotter_call_duration_ms.push_back(duration_ms(
+            std::chrono::steady_clock::now() - plotter_started_at));
         }
-        if (record_jsonl) jsonl->write(data);
+        if (record_jsonl) {
+          const auto enqueue_started_at = std::chrono::steady_clock::now();
+          jsonl->write(std::move(data));
+          jsonl_enqueue_duration_ms.push_back(duration_ms(
+            std::chrono::steady_clock::now() - enqueue_started_at));
+        }
       }
     }
 
@@ -1795,6 +1937,9 @@ int run(int argc, char * argv[])
   capture.rethrow_if_failed();
   const auto pipeline_run_finished_at = std::chrono::steady_clock::now();
   const auto pipeline_stats = capture.stats();
+  // 只在采集和控制循环结束后等待日志排空，避免将磁盘 I/O 放回实时路径。
+  if (jsonl && jsonl->enabled()) jsonl->drain();
+  const auto jsonl_stats = jsonl ? jsonl->stats() : tools::JsonlRecorder::Stats{};
   command_guard.stop();
   VideoRecordStats video_stats;
   if (video_recorder) {
@@ -1821,6 +1966,20 @@ int run(int argc, char * argv[])
     const auto capture_to_tx_p95 = percentile_ms(capture_to_tx_return_ms, 0.95);
     const auto feedback_bracket_p50 = percentile_ms(feedback_bracket_ms_samples, 0.50);
     const auto feedback_bracket_p95 = percentile_ms(feedback_bracket_ms_samples, 0.95);
+    const auto telemetry_build_p50 = percentile_ms(telemetry_build_duration_ms, 0.50);
+    const auto telemetry_build_p95 = percentile_ms(telemetry_build_duration_ms, 0.95);
+    const auto plotter_call_p50 = percentile_ms(plotter_call_duration_ms, 0.50);
+    const auto plotter_call_p95 = percentile_ms(plotter_call_duration_ms, 0.95);
+    const auto jsonl_enqueue_p50 = percentile_ms(jsonl_enqueue_duration_ms, 0.50);
+    const auto jsonl_enqueue_p95 = percentile_ms(jsonl_enqueue_duration_ms, 0.95);
+    const auto jsonl_dump_p50 = percentile_ms(jsonl_stats.dump_duration_ms, 0.50);
+    const auto jsonl_dump_p95 = percentile_ms(jsonl_stats.dump_duration_ms, 0.95);
+    const auto jsonl_stream_write_p50 = percentile_ms(
+      jsonl_stats.stream_write_duration_ms, 0.50);
+    const auto jsonl_stream_write_p95 = percentile_ms(
+      jsonl_stats.stream_write_duration_ms, 0.95);
+    const auto jsonl_flush_p50 = percentile_ms(jsonl_stats.flush_duration_ms, 0.50);
+    const auto jsonl_flush_p95 = percentile_ms(jsonl_stats.flush_duration_ms, 0.95);
     nlohmann::json summary{
       {"event", "run_summary"},
       {"steady_ns", steady_ns(pipeline_run_finished_at)},
@@ -1838,6 +1997,7 @@ int run(int argc, char * argv[])
       {"effective_tracker_update_fps", optional_number(effective_tracker_fps)},
       {"capture_queue_drops", pipeline_stats.capture_queue_drops},
       {"result_queue_drops", pipeline_stats.result_queue_drops},
+      {"known_drop_skips", pipeline_stats.known_drop_skips},
       {"reorder_skips", pipeline_stats.reorder_skips},
       {"late_result_drops", pipeline_stats.late_result_drops},
       {"timestamp_order_drops", pipeline_stats.timestamp_order_drops},
@@ -1846,20 +2006,39 @@ int run(int argc, char * argv[])
       {"capture_to_tx_return_p50_ms", optional_number(capture_to_tx_p50)},
       {"capture_to_tx_return_p95_ms", optional_number(capture_to_tx_p95)},
       {"feedback_bracket_p50_ms", optional_number(feedback_bracket_p50)},
-      {"feedback_bracket_p95_ms", optional_number(feedback_bracket_p95)}};
-    if (jsonl && jsonl->enabled()) jsonl->write(summary);
+      {"feedback_bracket_p95_ms", optional_number(feedback_bracket_p95)},
+      {"latency_telemetry_build_p50_ms", optional_number(telemetry_build_p50)},
+      {"latency_telemetry_build_p95_ms", optional_number(telemetry_build_p95)},
+      {"latency_plotter_call_p50_ms", optional_number(plotter_call_p50)},
+      {"latency_plotter_call_p95_ms", optional_number(plotter_call_p95)},
+      {"latency_jsonl_enqueue_p50_ms", optional_number(jsonl_enqueue_p50)},
+      {"latency_jsonl_enqueue_p95_ms", optional_number(jsonl_enqueue_p95)},
+      {"latency_jsonl_dump_p50_ms", optional_number(jsonl_dump_p50)},
+      {"latency_jsonl_dump_p95_ms", optional_number(jsonl_dump_p95)},
+      {"latency_jsonl_stream_write_p50_ms", optional_number(jsonl_stream_write_p50)},
+      {"latency_jsonl_stream_write_p95_ms", optional_number(jsonl_stream_write_p95)},
+      {"latency_jsonl_flush_p50_ms", optional_number(jsonl_flush_p50)},
+      {"latency_jsonl_flush_p95_ms", optional_number(jsonl_flush_p95)},
+      {"jsonl_queue_capacity", 32},
+      {"jsonl_accepted_samples_before_summary", jsonl_stats.accepted_samples},
+      {"jsonl_written_samples_before_summary", jsonl_stats.written_samples},
+      {"jsonl_dropped_samples_before_summary", jsonl_stats.dropped_samples},
+      {"jsonl_queue_peak", jsonl_stats.queue_peak},
+      {"jsonl_writer_error", jsonl_stats.error.empty()
+        ? nlohmann::json(nullptr) : nlohmann::json(jsonl_stats.error)}};
+    if (jsonl && jsonl->enabled()) jsonl->write(std::move(summary));
     const auto latency_p50_text = capture_to_command_p50
       ? fmt::format("{:.2f}", *capture_to_command_p50) : "n/a";
     const auto latency_p95_text = capture_to_command_p95
       ? fmt::format("{:.2f}", *capture_to_command_p95) : "n/a";
     tools::logger()->info(
       "[PipelineSummary] updates={} update_hz={} cmd_ready_p50/p95={}/{}ms "
-      "capture_drops={} result_drops={} reorder_skips={}",
+      "capture_drops={} result_drops={} known_drop_skips={} reorder_skips={}",
       tracker_update_count,
       effective_tracker_fps ? fmt::format("{:.1f}", *effective_tracker_fps) : "n/a",
       latency_p50_text, latency_p95_text,
       pipeline_stats.capture_queue_drops, pipeline_stats.result_queue_drops,
-      pipeline_stats.reorder_skips);
+      pipeline_stats.known_drop_skips, pipeline_stats.reorder_skips);
   }
   if (jsonl && jsonl->enabled()) {
     nlohmann::json shutdown{{"event", "shutdown"},
@@ -1878,7 +2057,18 @@ int run(int argc, char * argv[])
     for (const auto & event : gimbal.take_wire_events()) {
       shutdown["wire_trace_events"].push_back(wire_event_json(event));
     }
-    jsonl->write(shutdown);
+    jsonl->write(std::move(shutdown));
+  }
+  if (jsonl) {
+    jsonl->stop();
+    const auto final_jsonl_stats = jsonl->stats();
+    tools::logger()->info(
+      "[JSONL] accepted={} written={} dropped={} queue_peak={}",
+      final_jsonl_stats.accepted_samples, final_jsonl_stats.written_samples,
+      final_jsonl_stats.dropped_samples, final_jsonl_stats.queue_peak);
+    if (!final_jsonl_stats.error.empty()) {
+      tools::logger()->error("[JSONL] {}", final_jsonl_stats.error);
+    }
   }
   if (show) cv::destroyWindow("sentry_auto_aim_test");
   return 0;

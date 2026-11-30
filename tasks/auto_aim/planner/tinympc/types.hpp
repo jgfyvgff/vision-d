@@ -14,6 +14,11 @@ typedef double tinytype;  // should be double if you want to generate code
 typedef Matrix<tinytype, Dynamic, Dynamic> tinyMatrix;
 typedef Matrix<tinytype, Dynamic, 1> tinyVector;
 
+// 离线诊断回调：每次 ADMM 迭代报告状态/输入的 primal 与 dual residual。
+typedef void (*TinyIterationCallback)(
+    int iteration, tinytype primal_state, tinytype primal_input,
+    tinytype dual_state, tinytype dual_input, void *context);
+
 // typedef Matrix<tinytype, NSTATES, 1> tiny_VectorNx;
 // typedef Matrix<tinytype, NINPUTS, 1> tiny_VectorNu;
 // typedef Matrix<tinytype, NSTATES, NSTATES> tiny_MatrixNxNx;
@@ -166,6 +171,16 @@ typedef struct {
     tinyMatrix Bdyn;    // nx x nu (control matrix)
     tinyVector fdyn;    // nx x 1 (affine vector)
 
+    // 离线回放可单独替换首步模型；后续步继续使用固定 10 ms 的 A/B。
+    int first_step_model_enabled;
+    tinyMatrix first_step_Adyn;
+    tinyMatrix first_step_Bdyn;
+    tinyMatrix first_step_Kinf;
+    tinyMatrix first_step_Quu_inv;
+    tinyMatrix first_step_AmBKt;
+    tinyVector first_step_APf;
+    tinyVector first_step_BPf;
+
     // Reference trajectory to track for one horizon
     tinyMatrix Xref;    // nx x N
     tinyMatrix Uref;    // nu x N-1
@@ -192,6 +207,8 @@ typedef struct {
     TinySettings *settings; // Problem settings
     TinyCache *cache;       // Problem cache
     TinyWorkspace *work;    // Solver workspace
+    TinyIterationCallback iteration_callback;
+    void *iteration_context;
 } TinySolver;
 
 
