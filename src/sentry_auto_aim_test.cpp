@@ -108,7 +108,6 @@ const std::string keys =
   "{show           | false     | 显示检测框和预测装甲板}"
   "{enable-tx      | false     | 启用云台指令发送，默认关闭}"
   "{enable-fire    | false     | 启用火控请求，必须同时启用 --enable-tx}"
-  "{planner-mode   | three_solver | Planner 布局：three_solver 或 tx_pitch_only；后者仅禁火真机验证}"
   "{gimbal-sweep   | false     | 禁火执行正弦扫动和 5 度 yaw 阶跃}"
   "{gimbal-sweep-yaw-amplitude-deg | 2.0 | 扫动 yaw 振幅，最大 3 度}"
   "{gimbal-sweep-pitch-amplitude-deg | 1.0 | 扫动 pitch 振幅，最大 2 度}"
@@ -680,9 +679,34 @@ int run(int argc, char * argv[])
     cli.printErrors();
     return 2;
   }
+  // OpenCV 参数解析器会忽略未知选项，必须显式拒绝旧模式参数以免误判求解器布局。
+  for (int index = 1; index < argc; ++index) {
+    if (std::string(argv[index]).rfind("--planner-mode", 0) == 0) {
+      throw std::invalid_argument(
+        "--planner-mode is removed; sentry_auto_aim_test uses tx_pitch_only");
+    }
+  }
 
   const auto config_path = cli.get<std::string>(0);
   const auto yaml = tools::load(config_path);
+  // 前馈缩放只作用于最终 TX 发送量；缺省为原行为 1.0，配置范围为 [0, 1]。
+  const auto read_tx_ff_scale = [&yaml](const char * key) {
+    const auto node = yaml[key];
+    const double value = node && !node.IsNull() ? node.as<double>() : 1.0;
+    if (!std::isfinite(value) || value < 0.0 || value > 1.0) {
+      throw std::invalid_argument(
+        std::string(key) + " must be finite and in [0, 1]");
+    }
+    return value;
+  };
+  const double tx_yaw_velocity_ff_scale =
+    read_tx_ff_scale("planner_tx_yaw_velocity_ff_scale");
+  const double tx_pitch_velocity_ff_scale =
+    read_tx_ff_scale("planner_tx_pitch_velocity_ff_scale");
+  const double tx_yaw_acceleration_ff_scale =
+    read_tx_ff_scale("planner_tx_yaw_acceleration_ff_scale");
+  const double tx_pitch_acceleration_ff_scale =
+    read_tx_ff_scale("planner_tx_pitch_acceleration_ff_scale");
   const auto show_requested = cli.get<bool>("show");
   const auto debug_udp = cli.get<bool>("debug-udp");
   const auto debug_jsonl_path = cli.get<std::string>("debug-jsonl");
@@ -711,19 +735,14 @@ int run(int argc, char * argv[])
   }
   const auto enable_tx = cli.get<bool>("enable-tx");
   const auto enable_fire = cli.get<bool>("enable-fire");
-  const auto planner_mode_name = cli.get<std::string>("planner-mode");
+  // 真机测试入口固定使用两求解器；其他 Planner 入口仍保留三求解器兼容布局。
+  constexpr auto planner_mode = auto_aim::PlannerMode::tx_pitch_only;
+  constexpr const char * planner_mode_name =
+    planner_mode == auto_aim::PlannerMode::tx_pitch_only
+      ? "tx_pitch_only" : "three_solver";
   const bool planner_tx_yaw_solver_enabled =
     yaml["planner_switch_preview_tx_enabled"].IsDefined() &&
     yaml["planner_switch_preview_tx_enabled"].as<bool>();
-  auto_aim::PlannerMode planner_mode;
-  if (planner_mode_name == "three_solver") {
-    planner_mode = auto_aim::PlannerMode::three_solver;
-  } else if (planner_mode_name == "tx_pitch_only") {
-    planner_mode = auto_aim::PlannerMode::tx_pitch_only;
-  } else {
-    throw std::invalid_argument(
-      "--planner-mode must be three_solver or tx_pitch_only");
-  }
   const auto gimbal_sweep = cli.get<bool>("gimbal-sweep");
   const auto sweep_yaw_amplitude_deg =
     cli.get<double>("gimbal-sweep-yaw-amplitude-deg");
@@ -737,13 +756,10 @@ int run(int argc, char * argv[])
   if (enable_fire && !enable_tx) {
     throw std::invalid_argument("--enable-fire requires --enable-tx");
   }
-  // 两求解器目前只开放禁火验证，并要求保留逐帧反馈与命令日志。
+  // 两求解器真机入口允许按实际 TX/Pitch 状态开火，并保留逐帧运行日志。
   if (planner_mode == auto_aim::PlannerMode::tx_pitch_only) {
     if (!enable_tx) {
       throw std::invalid_argument("tx_pitch_only requires --enable-tx=1");
-    }
-    if (enable_fire) {
-      throw std::invalid_argument("tx_pitch_only requires --enable-fire=0");
     }
     if (debug_jsonl_path.empty()) {
       throw std::invalid_argument("tx_pitch_only requires --debug-jsonl");
@@ -841,6 +857,10 @@ int run(int argc, char * argv[])
         planner_mode == auto_aim::PlannerMode::three_solver},
       {"planner_tx_yaw_solver_allocated", planner_tx_yaw_solver_enabled},
       {"planner_pitch_solver_allocated", true},
+      {"planner_tx_yaw_velocity_ff_scale", tx_yaw_velocity_ff_scale},
+      {"planner_tx_pitch_velocity_ff_scale", tx_pitch_velocity_ff_scale},
+      {"planner_tx_yaw_acceleration_ff_scale", tx_yaw_acceleration_ff_scale},
+      {"planner_tx_pitch_acceleration_ff_scale", tx_pitch_acceleration_ff_scale},
       {"gimbal_sweep_enabled", gimbal_sweep},
       {"gimbal_sweep_yaw_amplitude_deg", sweep_yaw_amplitude_deg},
       {"gimbal_sweep_pitch_amplitude_deg", sweep_pitch_amplitude_deg},
@@ -915,7 +935,7 @@ int run(int argc, char * argv[])
       planner.has_main_yaw_solver() !=
         (planner_mode == auto_aim::PlannerMode::three_solver) ||
       !planner.has_tx_yaw_solver() || !planner.has_pitch_solver()) {
-    throw std::logic_error("Planner solver allocation does not match --planner-mode");
+    throw std::logic_error("Planner solver allocation does not match tx_pitch_only");
   }
   auto_aim::Shooter shooter(config_path, enable_fire);
   FrameCaptureWorker capture(
@@ -1305,6 +1325,21 @@ int run(int argc, char * argv[])
       }
     }
 
+    // 同时保留缩放前后值，JSONL 的 cmd_* 字段始终表示真正交给协议层的前馈。
+    const double tx_yaw_vel_unscaled = tx_yaw_vel;
+    const double tx_yaw_acc_unscaled = tx_yaw_acc;
+    const double tx_pitch_vel_unscaled = tx_pitch_vel;
+    const double tx_pitch_acc_unscaled = tx_pitch_acc;
+    tx_yaw_vel *= tx_yaw_velocity_ff_scale;
+    tx_yaw_acc *= tx_yaw_acceleration_ff_scale;
+    tx_pitch_vel *= tx_pitch_velocity_ff_scale;
+    tx_pitch_acc *= tx_pitch_acceleration_ff_scale;
+    if (!std::isfinite(tx_yaw_vel) || !std::isfinite(tx_yaw_acc) ||
+        !std::isfinite(tx_pitch_vel) || !std::isfinite(tx_pitch_acc)) {
+      command = {false, false, gimbal_state.yaw, gimbal_state.pitch};
+      command_source = "invalid_scaled_feedforward";
+    }
+
     const bool frame_fresh_at_tx =
       std::chrono::steady_clock::now() - frame.timestamp <= MAX_FRAME_AGE;
     if (!frame_fresh_at_tx) {
@@ -1326,8 +1361,8 @@ int run(int argc, char * argv[])
     const auto shooter_duration = std::chrono::steady_clock::now() - shooter_started_at;
     const bool distance_ok = target_distance >= 0.0 && target_distance <= max_shoot_distance;
     command.shoot = !gimbal_sweep && enable_fire && selected_armor_id.has_value() &&
-                    plan.control && plan.fire && shooter_fire && distance_ok &&
-                    frame_fresh_at_tx;
+                    command.control && plan.control && plan.fire && shooter_fire &&
+                    distance_ok && frame_fresh_at_tx;
 
     if (gimbal_sweep && !sweep_frame_abort_reason.empty()) {
       command = {false, false, gimbal_state.yaw, gimbal_state.pitch};
@@ -1411,6 +1446,14 @@ int run(int argc, char * argv[])
         : nlohmann::json(nullptr);
       data["cmd_yaw_deg"] = command.yaw * RAD_TO_DEG;
       data["cmd_pitch_deg"] = command.pitch * RAD_TO_DEG;
+      data["cmd_yaw_vel_unscaled_deg_s"] = command.control
+        ? tx_yaw_vel_unscaled * RAD_TO_DEG : 0.0;
+      data["cmd_yaw_acc_unscaled_deg_s2"] = command.control
+        ? tx_yaw_acc_unscaled * RAD_TO_DEG : 0.0;
+      data["cmd_pitch_vel_unscaled_deg_s"] = command.control
+        ? tx_pitch_vel_unscaled * RAD_TO_DEG : 0.0;
+      data["cmd_pitch_acc_unscaled_deg_s2"] = command.control
+        ? tx_pitch_acc_unscaled * RAD_TO_DEG : 0.0;
       data["cmd_yaw_vel_deg_s"] = command.control
         ? tx_yaw_vel * RAD_TO_DEG : 0.0;
       data["cmd_yaw_acc_deg_s2"] = command.control
@@ -1419,6 +1462,10 @@ int run(int argc, char * argv[])
         ? tx_pitch_vel * RAD_TO_DEG : 0.0;
       data["cmd_pitch_acc_deg_s2"] = command.control
         ? tx_pitch_acc * RAD_TO_DEG : 0.0;
+      data["tx_yaw_velocity_ff_scale"] = tx_yaw_velocity_ff_scale;
+      data["tx_yaw_acceleration_ff_scale"] = tx_yaw_acceleration_ff_scale;
+      data["tx_pitch_velocity_ff_scale"] = tx_pitch_velocity_ff_scale;
+      data["tx_pitch_acceleration_ff_scale"] = tx_pitch_acceleration_ff_scale;
       data["gimbal_sweep_active"] =
         gimbal_sweep && command.control ? 1 : 0;
       data["gimbal_sweep_elapsed_s"] = gimbal_sweep
@@ -1448,6 +1495,12 @@ int run(int argc, char * argv[])
       data["distance_ok"] = distance_ok ? 1 : 0;
       data["planner_control"] = plan.control ? 1 : 0;
       data["planner_fire"] = plan.fire ? 1 : 0;
+      data["planner_fire_pitch_output_valid"] =
+        plan.fire_pitch_output_valid ? 1 : 0;
+      data["planner_fire_tx_execution_valid"] =
+        plan.fire_tx_execution_valid ? 1 : 0;
+      data["planner_fire_tx_reference_clear"] =
+        plan.fire_tx_reference_clear ? 1 : 0;
       data["planner_solver_converged"] = plan.solver_converged ? 1 : 0;
       data["planner_mode"] = planner_mode_name;
       data["planner_main_yaw_solver_present"] = plan.main_yaw_solver_present;

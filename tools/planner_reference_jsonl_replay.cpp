@@ -229,6 +229,7 @@ struct SingleYawGateShadowResult
   bool tracking_phase_valid = false;
   bool selected_armor_matches = false;
   bool spike_clear = false;
+  bool tx_reference_clear = false;
   bool reference_angle_pass = false;
   bool feedback_valid = false;
   bool feedback_angle_pass = false;
@@ -265,6 +266,7 @@ SingleYawGateShadowResult evaluate_single_yaw_gate_shadow(
       std::isfinite(plan.pitch) && std::isfinite(plan.pitch_vel) &&
       std::isfinite(plan.pitch_acc);
   result.target_reference_finite =
+      plan.command_target_yaw_reference_valid &&
       std::isfinite(plan.command_target_yaw) &&
       std::isfinite(plan.command_target_pitch) &&
       std::isfinite(plan.command_target_yaw_vel) &&
@@ -279,7 +281,8 @@ SingleYawGateShadowResult evaluate_single_yaw_gate_shadow(
       break;
     case auto_aim::TxExecutionPath::mpc_converged:
       result.tx_execution_path_valid = plan.tx_mpc_valid &&
-          plan.tx_mpc_action_finite && plan.tx_mpc_solver_status == 0;
+          plan.tx_mpc_action_finite && plan.tx_mpc_solver_converged &&
+          plan.tx_mpc_solver_status == 0;
       break;
     default:
       // 初始化、有限未收敛控制及非有限回退不作为单 Yaw 候选有效路径。
@@ -290,6 +293,11 @@ SingleYawGateShadowResult evaluate_single_yaw_gate_shadow(
   result.selected_armor_matches = armor_id_valid &&
       plan.planner_target_armor_id == armor_id;
   result.spike_clear = !plan.tx_yaw_spike_suppressed;
+  result.tx_reference_clear = result.spike_clear &&
+      std::isfinite(plan.tx_preview_advance_yaw) &&
+      std::abs(plan.tx_preview_advance_yaw) <= 1e-6 &&
+      std::isfinite(plan.tx_to_raw_error_rad) &&
+      plan.tx_to_raw_error_rad < fire_threshold_rad;
   result.reference_angle_pass =
       std::isfinite(plan.fire_reference_error_rad) &&
       plan.fire_reference_error_rad < fire_threshold_rad;
@@ -302,7 +310,7 @@ SingleYawGateShadowResult evaluate_single_yaw_gate_shadow(
   result.candidate_pre_feedback = result.pitch_output_valid &&
       result.target_reference_finite && result.tx_output_finite &&
       result.tx_execution_path_valid && result.tracking_phase_valid &&
-      result.selected_armor_matches && result.spike_clear &&
+      result.selected_armor_matches && result.tx_reference_clear &&
       result.reference_angle_pass && result.feedback_valid;
   result.candidate_full =
       result.candidate_pre_feedback && result.feedback_angle_pass;
@@ -318,10 +326,12 @@ SingleYawGateShadowResult evaluate_single_yaw_gate_shadow(
   result.plan_fire_checkable = armor_id_valid &&
       (!plan.control || plan.diagnostic_valid);
   if (result.plan_fire_checkable) {
-    result.plan_fire_reconstructed = plan.control && plan.solver_converged &&
-        plan.feedback_alignment_valid &&
+    result.plan_fire_reconstructed = plan.control &&
+        result.pitch_output_valid && result.target_reference_finite &&
+        result.tx_output_finite && result.tx_execution_path_valid &&
+        result.tx_reference_clear && plan.feedback_alignment_valid &&
         plan.planner_target_armor_id == armor_id &&
-        plan.tx_timeline_phase == 0 && !plan.tx_yaw_spike_suppressed &&
+        plan.tx_timeline_phase == 0 &&
         std::isfinite(plan.fire_reference_error_rad) &&
         std::isfinite(plan.fire_alignment_error_rad) &&
         plan.fire_reference_error_rad < fire_threshold_rad &&
@@ -366,6 +376,8 @@ Json single_yaw_gate_shadow_json(
       {"candidate_selected_armor_matches",
           shadow.selected_armor_matches ? 1 : 0},
       {"candidate_spike_clear", shadow.spike_clear ? 1 : 0},
+      {"candidate_tx_reference_clear",
+          shadow.tx_reference_clear ? 1 : 0},
       {"candidate_reference_angle_pass",
           shadow.reference_angle_pass ? 1 : 0},
       {"feedback_valid", shadow.feedback_valid ? 1 : 0},

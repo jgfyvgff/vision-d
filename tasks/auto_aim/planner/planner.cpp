@@ -1363,6 +1363,7 @@ void Planner::prepare_tx_yaw(
             solver_status = tiny_solve(tx_yaw_solver_);
         }
         plan.tx_mpc_solver_status = solver_status;
+        plan.tx_mpc_solver_converged = solver_status == 0;
         plan.tx_mpc_iterations = tx_yaw_solver_->solution->iter;
         plan.tx_mpc_primal_residual_max = std::max(
             tx_yaw_solver_->work->primal_residual_state,
@@ -1593,10 +1594,51 @@ void Planner::prepare_control_yaw(
     plan.fire_reference_error_rad = std::hypot(
         tools::limit_rad(plan.command_target_yaw - plan.tx_yaw),
         plan.command_target_pitch - plan.pitch);
-    plan.fire = plan.solver_converged && plan.feedback_alignment_valid &&
+    plan.fire_pitch_output_valid = plan.pitch_solver_status == 0 &&
+        std::isfinite(plan.pitch) && std::isfinite(plan.pitch_vel) &&
+        std::isfinite(plan.pitch_acc);
+
+    // direct_tracking 每帧沿用有效 TX 轨迹，不调用 TX MPC；MPC 路径则要求本帧成功收敛。
+    switch (plan.tx_execution_path) {
+      case TxExecutionPath::direct_tracking:
+        plan.fire_tx_execution_valid = plan.tx_yaw_valid;
+        break;
+      case TxExecutionPath::mpc_converged:
+        plan.fire_tx_execution_valid = plan.tx_yaw_valid &&
+            plan.tx_mpc_valid && plan.tx_mpc_action_finite &&
+            plan.tx_mpc_solver_converged && plan.tx_mpc_solver_status == 0;
+        break;
+      default:
+        // 初始化、未收敛控制及非有限回退均不作为开火所依据的 TX 轨迹。
+        plan.fire_tx_execution_valid = false;
+        break;
+    }
+
+    const bool target_reference_valid =
+        plan.command_target_yaw_reference_valid &&
+        std::isfinite(plan.command_target_yaw) &&
+        std::isfinite(plan.command_target_yaw_vel) &&
+        std::isfinite(plan.command_target_pitch) &&
+        std::isfinite(plan.command_target_pitch_vel) &&
+        std::isfinite(plan.command_target_pitch_acc);
+    const bool tx_output_finite = plan.tx_yaw_valid &&
+        std::isfinite(plan.tx_yaw) &&
+        std::isfinite(plan.tx_yaw_vel_rad_s) &&
+        std::isfinite(plan.tx_yaw_acc_rad_s2);
+    plan.fire_tx_reference_clear =
+        !plan.tx_yaw_spike_suppressed &&
+        std::isfinite(plan.tx_preview_advance_yaw) &&
+        std::abs(plan.tx_preview_advance_yaw) <= 1e-6 &&
+        std::isfinite(plan.tx_to_raw_error_rad) &&
+        plan.tx_to_raw_error_rad < fire_thresh_;
+
+    // 开火资格绑定实际 TX Yaw 执行路径和 Pitch 求解结果，不依赖未发送的主 Yaw MPC。
+    plan.fire = plan.control && plan.fire_pitch_output_valid &&
+        target_reference_valid && tx_output_finite &&
+        plan.fire_tx_execution_valid && plan.fire_tx_reference_clear &&
+        plan.feedback_alignment_valid &&
         plan.planner_target_armor_id == armor_id &&
         plan.tx_timeline_phase == 0 &&
-        !plan.tx_yaw_spike_suppressed &&
         std::isfinite(plan.fire_reference_error_rad) &&
         std::isfinite(plan.fire_alignment_error_rad) &&
         plan.fire_reference_error_rad < fire_thresh_ &&
@@ -2266,6 +2308,9 @@ Plan Planner::plan(
     plan.command_target_pitch_acc =
       (traj(3, next_step + 1) - traj(3, next_step)) / DT;
     plan.command_target_yaw_vel = traj(1, next_step);
+    plan.command_target_yaw_reference_valid =
+      std::isfinite(plan.command_target_yaw) &&
+      std::isfinite(plan.command_target_yaw_vel);
     plan.target_yaw_100ms = tools::limit_rad(traj(0, diagnostic_step) + yaw0);
     plan.target_pitch_100ms = traj(2, diagnostic_step);
     plan.yaw = skip_main_yaw ? not_available

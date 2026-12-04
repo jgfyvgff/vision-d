@@ -362,6 +362,8 @@ struct Plan
   float command_target_pitch = 0.0F;
   // 当前物理板的局部 yaw 斜率，单位 rad/s；换板后用于建立新直线。
   float command_target_yaw_vel = 0.0F;
+  // 参考生成路径显式标记 yaw 位置和速度是否来自有效目标轨迹。
+  bool command_target_yaw_reference_valid = false;
   float command_target_pitch_vel = 0.0F;
   float command_target_pitch_acc = 0.0F;
   // 统一选择 MPC 或回退角后，供 TX 发送的最终 yaw 及其真实时间差分导数。
@@ -396,6 +398,8 @@ struct Plan
   int tx_timeline_phase = 0;
   double tx_timeline_remaining_ms = 0.0;
   bool tx_mpc_action_finite = false;
+  // 显式记录本帧 TX MPC 是否收敛，供真实执行路径开火门使用。
+  bool tx_mpc_solver_converged = false;
   bool tx_mpc_valid = false;
   int tx_mpc_solver_status = -1;
   int tx_mpc_iterations = 0;
@@ -498,8 +502,12 @@ struct Plan
   bool feedback_alignment_valid = false;
   // 两轴反馈误差合成值，单位 rad；仅反馈对准有效时才有意义。
   double fire_alignment_error_rad = 0.0;
-  // 规划轨迹与近未来参考轨迹的角度误差，单位 rad；仅真机入口使用。
+  // 规划轨迹与最终 TX/Pitch 命令参考的角度误差，单位 rad。
   double fire_reference_error_rad = 0.0;
+  // 当前真实发送路径的 Pitch、TX 执行路径和参考偏差门状态。
+  bool fire_pitch_output_valid = false;
+  bool fire_tx_execution_valid = false;
+  bool fire_tx_reference_clear = false;
   // 从当前时刻算起，预测参考轨迹首次换板的 10 ms 步数；-1 表示窗口内未换板。
   int preview_switch_step = -1;
   int preview_switch_id = -1;

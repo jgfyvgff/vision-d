@@ -263,29 +263,22 @@ JSONL 首行 `run_config` 保存本次 YAML 和命令行 `enable_tx`、`enable_f
 
 Plotter 使用 `planner_target_yaw_deg`、`planner_yaw_deg`、`planner_tx_yaw_deg`、`cmd_yaw_deg` 与 `rx_feedback_yaw_deg` 对比各环节；`gimbal_yaw_deg` 是图像时刻插值角，不能直接当作同一时刻的 RX。分析发送与反馈的时间关系应使用 JSONL 中的 TX/RX 事件时间戳。
 
-### 两求解器真机禁火验证
+### 两求解器运行与开火门
 
-`sentry_auto_aim_test` 默认使用 `three_solver`（主 Yaw、TX Yaw、Pitch），可通过 `--planner-mode=tx_pitch_only` 显式创建 TX Yaw 与 Pitch 两个求解器。两求解器模式要求 YAML 开启 `planner_switch_preview_tx_enabled: true`，并强制 `--enable-tx=1`、`--enable-fire=0` 和 `--debug-jsonl`；原始 `Plan::fire` 门控保持不变。主 Yaw 缺席时，已验证的目标参考入口继续提供控制，旧式 `plan(Target, bullet_speed)` 和居中诊断入口拒绝运行。默认模式和 `--planner-mode=three_solver` 都保留三求解器回退路径。
+`sentry_auto_aim_test` 固定使用 `tx_pitch_only`，只创建 TX Yaw 与 Pitch 两个求解器；不接受 `--planner-mode`。开火门按实际 TX Yaw 执行路径与 Pitch 求解结果判定：正常 `direct_tracking` 可用；TX MPC 路径要求本帧收敛且输出有限；初始化、未收敛和回退路径拒绝开火。门控继续检查最终 TX/Pitch 参考误差、反馈对准、当前板号、tracking 阶段、突刺抑制，并保留 Shooter、距离、帧新鲜度及扫动模式的外层限制，不再依赖未发送的主 Yaw MPC 收敛标志。
 
-真机禁火试跑前物理禁用发射机构并移除弹丸，确认云台活动范围安全。两求解器运行命令：
+启动仍要求 `--enable-tx=1` 和 `--debug-jsonl`；需要开火时使用 `--enable-fire=1`。Planner 前馈缩放位于 YAML，Yaw/Pitch 的速度和加速度分别配置；缺省比例为 1.0，范围为 [0, 1]。当前 `configs/sentry_srm.yaml` 的速度比例为 1.0、两轴加速度比例为 0.2。JSONL 的 `cmd_*_unscaled` 字段记录缩放前值，`cmd_*` 字段记录实际发送值。
+
+两求解器运行命令：
 
 ```bash
 ./build/sentry_auto_aim_test \
-  --planner-mode=tx_pitch_only --enable-tx=1 --enable-fire=0 \
+  --enable-tx=1 --enable-fire=1 \
   --debug-jsonl=logs/sentry_auto_aim_tx_pitch_only.jsonl \
   configs/sentry_srm.yaml
 ```
 
-回退到三求解器：
-
-```bash
-./build/sentry_auto_aim_test \
-  --planner-mode=three_solver --enable-tx=1 --enable-fire=0 \
-  --debug-jsonl=logs/sentry_auto_aim_three_solver.jsonl \
-  configs/sentry_srm.yaml
-```
-
-启动时会校验实际求解器分配；JSONL 首行记录模式和求解器布局，每帧记录主 Yaw 是否存在、是否跳过、Pitch/TX 求解状态以及 `tx_command_fire_flag` 和串口 wire trace。禁火运行要核对所有发送帧的火控位为零。
+启动时会校验实际求解器分配；JSONL 首行记录模式、求解器布局和前馈缩放，每帧记录 Pitch/TX 开火门分项、实际 TX 前馈以及 `tx_command_fire_flag` 和串口 wire trace。主 Yaw 缺席时，目标参考入口继续提供控制；旧式 `plan(Target, bullet_speed)` 和居中诊断入口拒绝运行。
 
 ### 禁火云台扫动诊断
 
