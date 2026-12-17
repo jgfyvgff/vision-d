@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "tasks/auto_aim/target.hpp"
+#include "tasks/auto_aim/yaw_center_filter.hpp"
 #include "tinympc/tiny_api.hpp"
 
 namespace auto_aim
@@ -667,6 +668,11 @@ private:
   double yaw_offset_;
   double pitch_offset_;
   double fire_thresh_;
+  // 重装：yaw 对准整车旋转中心，pitch 仍使用装甲板瞄准点。
+  bool yaw_to_center_ = false;
+  double yaw_center_tau_ = 0.03;
+  double yaw_center_max_rate_ = 120.0 / 57.3;
+  YawCenterFilter yaw_center_filter_;
   double tx_follow_rate_rad_s_ = 0.0;  // 普通跟踪阶段旧异常恢复逻辑的速率参数；切板 MPC 不使用。
   double tx_mpc_rho_ = 1.0;  // TX MPC 的 ADMM 惩罚参数，须与全局 Planner solver 分开调试。
   bool switch_preview_tx_enabled_ = false;  // 显式启用基于 Planner 预览的 TX MPC。
