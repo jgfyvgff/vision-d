@@ -31,10 +31,13 @@ bool Shooter::shoot(
   auto tolerance = std::sqrt(tools::square(target_x) + tools::square(target_y)) > judge_distance_
                      ? second_tolerance_
                      : first_tolerance_;
-  // tools::logger()->debug("d(command.yaw) is {:.4f}", std::abs(last_command_.yaw - command.yaw));
+  const double cmd_step_yaw =
+    std::abs(tools::limit_rad(command.yaw - last_command_.yaw));
+  const double tx_rx_yaw_err =
+    std::abs(tools::limit_rad(gimbal_pos[0] - command.yaw));
   if (
-    std::abs(last_command_.yaw - command.yaw) < tolerance * 2 &&  //此时认为command突变不应该射击
-    std::abs(gimbal_pos[0] - last_command_.yaw) < tolerance &&    //应该减去上一次command的yaw值
+    cmd_step_yaw < tolerance * 2 &&  // 此时认为 command 突变不应该射击
+    tx_rx_yaw_err < tolerance &&     // 当前发送角与最新云台反馈角对准检查
     aimer.debug_aim_point.valid) {
     last_command_ = command;
     return true;

@@ -184,6 +184,8 @@ int run(int argc, char * argv[])
     debug_display = std::make_unique<tools::AsyncDebugDisplay>(33ms);
   }
   tools::TxCommandRateWindow tx_rate_window;
+  auto_aim::FireRateLimiter fire_rate_limiter(
+      options.fire_max_rate_hz, options.fire_pulse_duration_ms);
 
   auto last_status_log = std::chrono::steady_clock::now();
   std::optional<std::chrono::steady_clock::time_point> previous_process_started_at;
@@ -377,15 +379,22 @@ int run(int argc, char * argv[])
       const auto x = targets.front().ekf_x();
       target_distance = std::hypot(x[0], x[2]);
     }
-    // Shooter 的跳变与反馈对准判据也要看当前实际 TX 角和最新 RX yaw。
+    // Shooter 比对当前无响应提前量的 Aimer 弹道角与最新 RX yaw，避免 40~55 ms TX 提前量在高速陀螺中段误掐火。
+    io::Command shooter_reference = command;
+    if (aimer_called && aimer_command.control) {
+      shooter_reference.yaw = aimer_command.yaw;
+      shooter_reference.pitch = aimer_command.pitch;
+    }
     const auto shooter_started_at = std::chrono::steady_clock::now();
-    const bool shooter_fire = aim_core.shoot(command, tracking, gimbal_state);
+    const bool shooter_fire = aim_core.shoot(shooter_reference, tracking, gimbal_state);
     const auto shooter_duration = std::chrono::steady_clock::now() - shooter_started_at;
     const bool distance_ok = target_distance >= 0.0 && target_distance <= max_shoot_distance;
-    command.shoot = auto_aim::request_fire({
+    const bool raw_fire_request = auto_aim::request_fire({
         gimbal_sweep, enable_fire, selected_armor_id.has_value(),
         command.control, plan.control, plan.fire, shooter_fire,
         distance_ok, frame_fresh_at_tx});
+    command.shoot = fire_rate_limiter.apply(
+        raw_fire_request, std::chrono::steady_clock::now());
 
     if (gimbal_sweep && !sweep_frame_abort_reason.empty()) {
       command = {false, false, gimbal_state.yaw, gimbal_state.pitch};

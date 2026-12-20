@@ -99,5 +99,24 @@ int main()
     const auto invalid = io::encode_vision_to_gimbal(io::VisionToGimbal{
         true, false, std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F, 0.0F, 0.0F, 0.0F});
     require(!invalid.has_value());
+
+    // 验证 SRM 18 字节协议（include_feedforward=false）：body_len=16，仅含 ID 1 + ID 2。
+    const auto compact = io::encode_vision_to_gimbal(
+        io::VisionToGimbal{true, true, 0.25F, 0.1F, -0.2F, 0.3F, 0.4F, 0.5F}, true, false);
+    require(compact.has_value());
+    require(compact->length == 18);
+    require(get_u16_le(compact->bytes, 0) == 16);
+    require(get_u16_le(compact->bytes, 2) == 1);
+    expect_near(get_f32_le(compact->bytes, 4), 0.25F * kRadToDeg);
+    expect_near(get_f32_le(compact->bytes, 8), -0.3F * kRadToDeg);
+    require(get_u16_le(compact->bytes, 12) == 2);
+    require(get_i32_le(compact->bytes, 14) == 1);
+
+    const auto compact_nofire = io::encode_vision_to_gimbal(
+        io::VisionToGimbal{true, false, 0.25F, 0.0F, 0.0F, 0.3F, 0.0F, 0.0F}, true, false);
+    require(compact_nofire.has_value());
+    require(compact_nofire->length == 18);
+    require(get_u16_le(compact_nofire->bytes, 0) == 16);
+    require(get_i32_le(compact_nofire->bytes, 14) == 0);
     return 0;
 }

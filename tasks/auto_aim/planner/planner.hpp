@@ -500,14 +500,21 @@ struct Plan
   double feedback_pitch_error_rad = 0.0;
   // 反馈对准误差有效标记；同济 Planner 入口不读取云台反馈，因此保持 false。
   bool feedback_alignment_valid = false;
+  // 按目标水平距离与装甲板尺寸计算的半宽/半高张角（rad），用于按距离自适应收放开火门控。
+  double fire_feedback_armor_half_width_rad = 0.0;
+  double fire_feedback_armor_half_height_rad = 0.0;
+  double fire_feedback_yaw_tolerance_rad = 0.0;
+  double fire_feedback_pitch_tolerance_rad = 0.0;
   // 两轴反馈误差合成值，单位 rad；仅反馈对准有效时才有意义。
   double fire_alignment_error_rad = 0.0;
   // 规划轨迹与最终 TX/Pitch 命令参考的角度误差，单位 rad。
   double fire_reference_error_rad = 0.0;
-  // 当前真实发送路径的 Pitch、TX 执行路径和参考偏差门状态。
+  // 当前真实发送路径的 Pitch、TX 执行路径、参考偏差、反馈对准和换板前提前停火门状态。
   bool fire_pitch_output_valid = false;
   bool fire_tx_execution_valid = false;
   bool fire_tx_reference_clear = false;
+  bool fire_feedback_aligned = true;
+  bool fire_pre_switch_clear = true;
   // 从当前时刻算起，预测参考轨迹首次换板的 10 ms 步数；-1 表示窗口内未换板。
   int preview_switch_step = -1;
   int preview_switch_id = -1;
@@ -667,6 +674,16 @@ private:
   double yaw_offset_;
   double pitch_offset_;
   double fire_thresh_;
+  // 当帧无提前量目标（Aimer）与云台反馈的对准开火门限（rad；0 表示关闭）。
+  double fire_feedback_yaw_tolerance_rad_ = 0.0;
+  double fire_feedback_pitch_tolerance_rad_ = 0.0;
+  // 按装甲板半宽/半高比例自动计算门限（0 表示关闭；同时设固定角度时取更严者）。
+  double fire_feedback_armor_width_ratio_ = 0.0;
+  // 拨弹盘停转提前量（ms）：在进入换板过渡窗口前再额外提前关火，0 表示关闭。
+  double fire_stop_lead_ms_ = 0.0;
+  // 允许在换板预览前半段（tx_phase==1、目标仍为旧板且真实反馈对准）继续开火，
+  // 回收云台响应滞后导致的旧板黄金射击时间；关闭时一进 tx_phase==1 即停火。
+  bool fire_allow_preview_switch_ = false;
   double tx_follow_rate_rad_s_ = 0.0;  // 普通跟踪阶段旧异常恢复逻辑的速率参数；切板 MPC 不使用。
   double tx_mpc_rho_ = 1.0;  // TX MPC 的 ADMM 惩罚参数，须与全局 Planner solver 分开调试。
   bool switch_preview_tx_enabled_ = false;  // 显式启用基于 Planner 预览的 TX MPC。

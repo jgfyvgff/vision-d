@@ -3,10 +3,12 @@
 #include <cstddef>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <stdexcept>
 
 #include "tasks/auto_aim/aimer.hpp"
 #include "tasks/auto_aim/planner/planner.hpp"
+#include "tools/yaml.hpp"
 
 namespace
 {
@@ -498,6 +500,226 @@ void test_settling_observed_velocity_eliminates_acceleration_lag()
     require(exited_step >= 0 && exited_step <= 10 && settling_frames <= 11,
         "settling must converge within 10 frames even when raw target rate exceeds model velocity");
 }
+
+void test_feedback_and_tx_rx_fire_gate()
+{
+    // 生成独立测试配置副本，避免 NUC 现场调参（如改小 stop_lead_ms）影响单测判定。
+    auto yaml = tools::load("configs/standard_srm.yaml");
+    yaml["planner_switch_preview_tx_enabled"] = true;
+    yaml["planner_switch_preview_window_steps"] = 8;
+    yaml["planner_fire_feedback_armor_width_ratio"] = 0.75;
+    yaml["planner_fire_feedback_yaw_tolerance_deg"] = 0.0;
+    yaml["planner_fire_feedback_pitch_tolerance_deg"] = 0.0;
+    yaml["planner_fire_stop_lead_ms"] = 50.0;
+    yaml["planner_fire_allow_preview_switch"] = false;
+    const std::string test_cfg = "/tmp/vision_d_planner_fire_gate_test.yaml";
+    {
+        std::ofstream out(test_cfg);
+        out << yaml;
+    }
+    auto_aim::Planner planner(
+        test_cfg, {}, auto_aim::PlannerMode::tx_pitch_only);
+
+    auto eval = [&](int elapsed_ms, double tx_yaw_deg, double rx_yaw_deg,
+                    double fb_yaw_err_deg, double tx_pitch_deg,
+                    double rx_pitch_deg, double fb_pitch_err_deg,
+                    double dist_m = 6.2, int preview_switch_step = -1) {
+        auto_aim::Plan plan{};
+        plan.control = true;
+        plan.fire = true;
+        plan.diagnostic_valid = true;
+        plan.command_target_yaw = static_cast<float>(tx_yaw_deg * kRadPerDegree);
+        plan.command_target_yaw_vel = 0.0F;
+        plan.command_target_yaw_reference_valid = true;
+        plan.command_target_pitch = static_cast<float>(tx_pitch_deg * kRadPerDegree);
+        plan.command_target_pitch_vel = 0.0F;
+        plan.command_target_pitch_acc = 0.0F;
+        plan.pitch = static_cast<float>(tx_pitch_deg * kRadPerDegree);
+        plan.pitch_vel = 0.0F;
+        plan.pitch_acc = 0.0F;
+        plan.pitch_solver_status = 0;
+        plan.planner_target_armor_id = 0;
+        plan.preview_switch_step = preview_switch_step;
+        plan.feedback_alignment_valid = true;
+        plan.feedback_yaw_error_rad = fb_yaw_err_deg * kRadPerDegree;
+        plan.feedback_pitch_error_rad = fb_pitch_err_deg * kRadPerDegree;
+        plan.fire_feedback_armor_half_width_rad = std::atan2(0.0675, dist_m);
+        plan.fire_feedback_armor_half_height_rad = std::atan2(0.0625, dist_m);
+        const auto now = std::chrono::steady_clock::time_point{} +
+            std::chrono::milliseconds(elapsed_ms);
+        const auto_aim::PlannerState feedback{
+            rx_yaw_deg * kRadPerDegree, 0.0, rx_pitch_deg * kRadPerDegree, 0.0};
+        planner.prepare_control_yaw(plan, 1, 0, feedback, now, nullptr, now);
+        return plan;
+    };
+
+    // 预热首帧初始化 TX 状态（从目标角 10° 起步），后续进入 direct_tracking 后检验按距离自适应门控。
+    eval(0, 10.0, 10.0, 0.0, 1.0, 1.0, 0.0, 6.2);
+
+    // 1. 远距 6.2m（半宽 0.62°，0.75x ≈ 0.47°）：|fb_yaw|=0.40° 放行，|fb_yaw|=0.60° 拦截。
+    const auto far_ok = eval(10, 10.0, 9.45, 0.40, 1.0, 0.85, 0.15, 6.2);
+    require(far_ok.fire_feedback_aligned && far_ok.fire,
+        "aligned far tracking within 0.75x armor half-width must pass");
+    const auto far_block = eval(20, 10.0, 9.65, 0.60, 1.0, 0.90, 0.10, 6.2);
+    require(!far_block.fire_feedback_aligned && !far_block.fire,
+        "far tracking outside 0.75x armor half-width must block fire");
+
+    // 2. 近距 3.3m 高速陀螺（半宽 1.17°，0.75x ≈ 0.88°）：即使 |tx-rx|=1.55° 很大、|fb_yaw|=0.60° 仍放行，
+    //    但换板未到位 |fb_yaw|=0.95° 必须拦截。
+    const auto near_fast_ok = eval(30, 10.0, 8.45, 0.60, 1.0, 0.85, 0.15, 3.3);
+    require(near_fast_ok.fire_feedback_aligned && near_fast_ok.fire,
+        "near high-speed tracking within 0.75x armor half-width must not choke on TX lead");
+    const auto near_switch_block = eval(40, 10.0, 9.65, 0.95, 1.0, 0.90, 0.10, 3.3);
+    require(!near_switch_block.fire_feedback_aligned && !near_switch_block.fire,
+        "near post-switch frame exceeding 0.75x armor half-width must block fire");
+
+    // 3. Pitch 未到位（6.2m 半高 0.58°，0.75x ≈ 0.43°，|fb_pitch|=0.60°）-> 必须拦截。
+    const auto pitch_lag = eval(50, 10.0, 9.8, 0.15, 1.0, 0.40, 0.60, 6.2);
+    require(!pitch_lag.fire_feedback_aligned && !pitch_lag.fire,
+        "excessive feedback pitch gap must block fire");
+
+    // 4. 换板前拨弹盘停转提前量（window=80ms + lead=50ms = 130ms = 13 步）：
+    //    距离换板 200ms (20步) 放行，进入 130ms (13步) 内提前关火。
+    const auto far_from_switch = eval(60, 10.0, 9.8, 0.15, 1.0, 0.90, 0.10, 6.2, 20);
+    require(far_from_switch.fire_pre_switch_clear && far_from_switch.fire,
+        "switch beyond preview window plus stop lead must allow fire");
+    const auto pre_switch_stop = eval(70, 10.0, 9.8, 0.15, 1.0, 0.90, 0.10, 6.2, 13);
+    require(!pre_switch_stop.fire_pre_switch_clear && !pre_switch_stop.fire,
+        "switch within preview window plus stop lead must stop fire early for feeder coast-down");
+}
+
+void test_preview_switch_fire_unlock_and_stop_lead()
+{
+    auto make_planner = [](bool allow_preview, double stop_lead_ms, const std::string & path) {
+        auto yaml = tools::load("configs/standard_srm.yaml");
+        yaml["planner_switch_preview_tx_enabled"] = true;
+        yaml["planner_switch_preview_window_steps"] = 8;
+        yaml["planner_fire_feedback_armor_width_ratio"] = 0.75;
+        yaml["planner_fire_feedback_yaw_tolerance_deg"] = 0.0;
+        yaml["planner_fire_feedback_pitch_tolerance_deg"] = 0.0;
+        yaml["planner_fire_allow_preview_switch"] = allow_preview;
+        yaml["planner_fire_stop_lead_ms"] = stop_lead_ms;
+        {
+            std::ofstream out(path);
+            out << yaml;
+        }
+        return auto_aim::Planner(path, {}, auto_aim::PlannerMode::tx_pitch_only);
+    };
+
+    auto make_preview = [](int switch_step) {
+        auto_aim::SwitchPreview preview{};
+        preview.valid = true;
+        preview.switch_step = switch_step;
+        preview.switch_id = 1;
+        for (int i = 0; i < auto_aim::HORIZON; ++i) {
+            preview.armor_id[static_cast<std::size_t>(i)] = i < switch_step ? 0 : 1;
+            preview.yaw_rad[static_cast<std::size_t>(i)] =
+                (i < switch_step ? 10.0 : 18.0) * kRadPerDegree;
+            preview.yaw_vel_rad_s[static_cast<std::size_t>(i)] = 0.0;
+        }
+        return preview;
+    };
+
+    auto run_step = [&](auto_aim::Planner & planner, int elapsed_ms,
+                        int armor_id, int planner_target_id,
+                        double fb_yaw_err_deg, int psw_step,
+                        const auto_aim::SwitchPreview * preview) {
+        auto_aim::Plan plan{};
+        plan.control = true;
+        plan.fire = true;
+        plan.diagnostic_valid = true;
+        plan.command_target_yaw = static_cast<float>(
+            (armor_id == 0 ? 10.0 : 18.0) * kRadPerDegree);
+        plan.command_target_yaw_vel = 0.0F;
+        plan.command_target_yaw_reference_valid = true;
+        plan.command_target_pitch = static_cast<float>(1.0 * kRadPerDegree);
+        plan.command_target_pitch_vel = 0.0F;
+        plan.command_target_pitch_acc = 0.0F;
+        plan.pitch = static_cast<float>(1.0 * kRadPerDegree);
+        plan.pitch_vel = 0.0F;
+        plan.pitch_acc = 0.0F;
+        plan.pitch_solver_status = 0;
+        plan.planner_target_armor_id = planner_target_id;
+        plan.preview_switch_step = psw_step;
+        plan.feedback_alignment_valid = true;
+        plan.feedback_yaw_error_rad = fb_yaw_err_deg * kRadPerDegree;
+        plan.feedback_pitch_error_rad = 0.05 * kRadPerDegree;
+        plan.fire_feedback_armor_half_width_rad = std::atan2(0.0675, 3.13);
+        plan.fire_feedback_armor_half_height_rad = std::atan2(0.0625, 3.13);
+        const auto now = std::chrono::steady_clock::time_point{} +
+            std::chrono::milliseconds(elapsed_ms);
+        const auto_aim::PlannerState feedback{
+            10.0 * kRadPerDegree, 0.0, 1.0 * kRadPerDegree, 0.0};
+        planner.prepare_control_yaw(plan, 1, armor_id, feedback, now, preview, now);
+        return plan;
+    };
+
+    // 1. 开启 allow_preview_switch 且 stop_lead=0：
+    //    tx_phase==1 前半段（目标仍为旧板 0 且真实反馈在半宽内）允许开火；
+    //    但反馈偏出旧板、目标板已切走(planner_target_armor_id=1)或真实换板(tx_phase==2)均必须停火。
+    {
+        auto planner = make_planner(true, 0.0, "/tmp/vision_d_preview_fire_on.yaml");
+        const auto p7 = make_preview(7);
+        const auto p6 = make_preview(6);
+        const auto p5 = make_preview(5);
+        const auto p4 = make_preview(4);
+        const auto p2 = make_preview(2);
+        run_step(planner, 0, 0, 0, 0.1, 7, nullptr);   // 初始化
+        run_step(planner, 10, 0, 0, 0.1, 7, nullptr);  // settling -> tracking
+        run_step(planner, 20, 0, 0, 0.1, 7, &p7);      // preview 候选第 1 帧
+        const auto ph1_ok = run_step(planner, 30, 0, 0, 0.25, 6, &p6);  // 提交进入 tx_phase==1
+        require(ph1_ok.tx_timeline_phase == 1,
+            "committed preview must enter tx_timeline_phase 1");
+        require(ph1_ok.fire_feedback_aligned && ph1_ok.fire,
+            "preview switch with aligned feedback on old plate must allow fire");
+
+        const auto ph1_fb_bad = run_step(planner, 40, 0, 0, 1.10, 5, &p5);
+        require(ph1_fb_bad.tx_timeline_phase == 1 && !ph1_fb_bad.fire,
+            "preview switch must stop fire once real barrel leaves adaptive armor gate");
+
+        const auto ph1_pid_switched = run_step(planner, 50, 0, 1, 0.15, 2, &p2);
+        require(ph1_pid_switched.tx_timeline_phase == 1 && !ph1_pid_switched.fire,
+            "preview switch must stop fire once planner target switches to next armor");
+
+        const auto ph2_switch = run_step(planner, 60, 1, 1, 0.10, -1, nullptr);
+        require(ph2_switch.tx_timeline_phase == 2 && !ph2_switch.fire,
+            "observed armor switch entering settling phase 2 must block fire");
+        (void)p4;
+    }
+
+    // 2. 开启 allow_preview_switch 且 stop_lead=10ms（截止=20+10=30ms=3步）：
+    //    psw=4 放行，psw=3 提前停火。
+    {
+        auto planner = make_planner(true, 10.0, "/tmp/vision_d_preview_fire_lead10.yaml");
+        const auto p6 = make_preview(6);
+        const auto p5 = make_preview(5);
+        const auto p4 = make_preview(4);
+        const auto p3 = make_preview(3);
+        run_step(planner, 0, 0, 0, 0.1, 6, nullptr);
+        run_step(planner, 10, 0, 0, 0.1, 6, nullptr);
+        run_step(planner, 20, 0, 0, 0.1, 6, &p6);
+        run_step(planner, 30, 0, 0, 0.1, 5, &p5);
+        const auto psw4_ok = run_step(planner, 40, 0, 0, 0.20, 4, &p4);
+        require(psw4_ok.tx_timeline_phase == 1 && psw4_ok.fire_pre_switch_clear && psw4_ok.fire,
+            "stop_lead=10ms with preview fire unlock must allow psw_step=4");
+        const auto psw3_stop = run_step(planner, 50, 0, 0, 0.20, 3, &p3);
+        require(psw3_stop.tx_timeline_phase == 1 && !psw3_stop.fire_pre_switch_clear && !psw3_stop.fire,
+            "stop_lead=10ms with preview fire unlock must stop fire at psw_step=3");
+    }
+
+    // 3. 关闭 allow_preview_switch：进入 tx_phase==1 立刻停火（保持旧行为）。
+    {
+        auto planner = make_planner(false, 0.0, "/tmp/vision_d_preview_fire_off.yaml");
+        const auto p7 = make_preview(7);
+        const auto p6 = make_preview(6);
+        run_step(planner, 0, 0, 0, 0.1, 7, nullptr);
+        run_step(planner, 10, 0, 0, 0.1, 7, nullptr);
+        run_step(planner, 20, 0, 0, 0.1, 7, &p7);
+        const auto ph1_blocked = run_step(planner, 30, 0, 0, 0.10, 6, &p6);
+        require(ph1_blocked.tx_timeline_phase == 1 && !ph1_blocked.fire,
+            "disabled preview fire unlock must block fire during tx_timeline_phase 1");
+    }
+}
 }  // namespace
 
 int main()
@@ -510,5 +732,7 @@ int main()
     test_settling_velocity_gate_and_reversal_no_runaway();
     test_fast_approaching_target_far_horizon_clamped();
     test_settling_observed_velocity_eliminates_acceleration_lag();
+    test_feedback_and_tx_rx_fire_gate();
+    test_preview_switch_fire_unlock_and_stop_lead();
     return 0;
 }

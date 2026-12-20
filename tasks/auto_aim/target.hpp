@@ -103,7 +103,7 @@ public:
   Target() = default;
   Target(
     const Armor & armor, std::chrono::steady_clock::time_point t, double radius, int armor_num,
-    Eigen::VectorXd P0_dig);
+    Eigen::VectorXd P0_dig, bool upright_bootstrap = false);
   Target(double x, double vyaw, double radius, double h);
   // 用已记录的 13 维 Tracker 状态构造离线预测目标；协方差置零，不参与观测更新。
   static Target from_prediction_state(

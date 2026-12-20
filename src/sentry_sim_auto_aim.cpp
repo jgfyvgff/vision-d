@@ -343,7 +343,12 @@ int run(int argc, char * argv[])
       final_cmd.shoot = false;
     }
 
-    const bool shooter_fire = aim_core.shoot(final_cmd, tracking, feedback.gimbal_state);
+    io::Command shooter_reference = final_cmd;
+    if (aiming.aimer_called && aiming.aimer_command.control) {
+      shooter_reference.yaw = aiming.aimer_command.yaw;
+      shooter_reference.pitch = aiming.aimer_command.pitch;
+    }
+    const bool shooter_fire = aim_core.shoot(shooter_reference, tracking, feedback.gimbal_state);
     const bool distance_ok = target_distance >= 0.0 && target_distance <= opts.max_shoot_distance;
     const bool allow_fire = opts.enable_fire && frame.auto_aim_enabled;
 

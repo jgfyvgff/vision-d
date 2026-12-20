@@ -89,6 +89,7 @@ gimbal_baudrate: 115200
 gimbal_command_tx_hz: 1000
 gimbal_command_timeout_ms: 50 # 视觉命令超时后保留角度但强制清除开火位
 gimbal_pitch_positive_up: true # 步兵下位机串口 pitch 为正=抬头、负=低头（哨兵默认 false 为正=低头）
+gimbal_tx_include_feedforward: false # 严格遵循 SRM 18 字节协议（body_len=16，仅发 ID 1 云台角 + ID 2 fire_flag）
 # 串口偏移用于修正原始反馈姿态查询时刻；负值使查询时刻提前，单位 us。
 serial_send_to_image_microseconds: -4650
 #####-----tracker参数-----#####
@@ -107,13 +108,15 @@ balance_initial_covariance_diagonal: [1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1, 0.
 outpost_initial_covariance_diagonal: [1, 1e-6, 1, 1e-6, 1, 1e-6, 0.4, 100, 1e-4, 0.04, 0.04, 1e-4, 1e-4]
 base_initial_covariance_diagonal: [1, 64, 1, 64, 1, 64, 0.4, 100, 1e-4, 0, 0, 0.25, 0.25]
 standard_initial_position_variance: 1.0 # m²
-standard_initial_velocity_variance: 64.0 # (m/s)²
+standard_initial_velocity_variance: 64.0 # (m/s)²，仅水平 vx/vy
+standard_initial_vertical_velocity_variance: 0.25 # (m/s)²；独立收紧地面车垂直初速方差，防切目标首几帧 vz 尖峰把 Pitch 拉低
 standard_initial_center_yaw_variance: 0.4 # rad²
-standard_initial_tilt_variance: 0.16 # rad²，roll/pitch 初始 SO(3) 局部误差方差（兼顾实机坡度与远端抑制）
+standard_initial_tilt_variance: 0.01 # rad²（±5.7°），防切目标首帧 PnP 噪声吸成假倾角
+standard_upright_bootstrap_enabled: true # 建轨首帧剥离单板 PnP roll/pitch 噪声，从纯水平 yaw 起步
 standard_initial_angular_velocity_variance: 100.0 # (rad/s)²
 standard_radius_variance: 0.0004 # m²，对应 2 cm 软先验
 standard_radius_delta_variance: 0.000001 # m²，两组半径差约束方差
-standard_height_delta_variance: 1.0 # m²
+standard_height_delta_variance: 0.0025 # m²（±5 cm），防重建时高低板高度差跳变
 standard_geometry_constraint: false
 standard_radius_delta_constraint: true
 # 同车双板首次建轨用两个装甲板共同选择 IPPE 分支；门限单位为原图像素。
@@ -142,7 +145,7 @@ qxyz_output: [1e-6, 1e-6, 1e-6] # 前哨站固定无平移，严禁吸收虚假�
 qyaw_output: 0.01 # rad²/s⁴
 q_r: 0.0000001
 q_h: 0.0000001
-q_wpr: 0.004 # rad²/s，roll/pitch 随机游走（保留 ±6° 真机起伏余量同时抑制远端俯仰泄漏）
+q_wpr: 0.0005 # rad²/s，抑制单板 PnP 噪声泄漏成 roll/pitch 倾角把装甲板 z 拉低
 r_sigma_angle: 0.1 # rad
 r_sigma_px_by_length_ratio: 0.2
 r_sigma_length_by_length_ratio: 0.3
@@ -186,6 +189,11 @@ ballistic_resistance: 0.092 # 1/m，水平二次阻力 dv/dt=-k·v²；0 退回�
 ballistic_gravity: 9.7833 # m/s²
 aim_bullet_speed_mps: 23.5 # m/s；当前下位机弹速反馈异常，瞄准与规划暂用配置值
 fire_thresh: 0.003 # rad，规划参考误差与 TX 偏差上限
+planner_fire_feedback_armor_width_ratio: 0.75 # 按目标距离与装甲板半宽/半高自动缩放开火门限（0 关闭；3.3m≈0.87°, 4m≈0.73°, 6.2m≈0.47°）
+planner_fire_feedback_yaw_tolerance_deg: 0 # deg；固定 Yaw 误差上限（0 表示仅用按距离半宽比例；>0 时取更严者）
+planner_fire_feedback_pitch_tolerance_deg: 0 # deg；固定 Pitch 误差上限（0 表示仅用按距离半高比例；>0 时取更严者）
+planner_fire_stop_lead_ms: 20 # ms；拨弹盘停转提前量（配合 allow_preview_switch 时 20=psw>=5 兼顾+40~50ms出膛延迟与高占空比，30=psw>=6最稳）
+planner_fire_allow_preview_switch: true # 允许换板预览前半段(tx_phase==1 且真实反馈仍对准旧板)继续开火，回收云台滞后浪费的射击时间
 planner_tx_follow_rate_deg_s: 35 # 普通跟踪阶段异常恢复限速；切板 MPC 不限制角速度
 planner_switch_preview_tx_enabled: true # 两帧确认后由 TX MPC 跟踪 Planner 统一时间轴预览；按当前板 TX 偏差门控开火
 # TX 前馈缩放只影响最终发送量；每轴、每类独立配置，单位为比例，范围 [0, 1]。
@@ -213,6 +221,8 @@ first_tolerance: 5 # 近距离射击容差，degree
 second_tolerance: 2 # 远距离射击容差，degree
 judge_distance: 3 #距离判断阈值
 max_shoot_distance: 5 #目标水平距离超过该值(m)则禁止开火
+fire_max_rate_hz: 8 # Hz；视觉侧最大开火频率（脉冲限频），0 表示不限频
+fire_pulse_duration_ms: 35 # ms；单次开火脉冲拉高时长（按拨弹盘启停延迟微调，通常 20~50 ms）
 auto_fire: false # 兼容其他旧入口；两个哨兵入口使用命令行 --enable-fire
 
 #####-----decider参数-----#####

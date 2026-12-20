@@ -192,7 +192,7 @@ namespace auto_aim
 {
 Target::Target(
   const Armor & armor, std::chrono::steady_clock::time_point t, double radius, int armor_num,
-  Eigen::VectorXd P0_dig)
+  Eigen::VectorXd P0_dig, bool upright_bootstrap)
 : name(armor.name),
   armor_type(armor.type),
   jumped(false),
@@ -216,8 +216,8 @@ Target::Target(
 
   const Eigen::Matrix3d armor_rotation = rotation_from_ypr(ypr);
   Eigen::Matrix3d car_rotation = armor_rotation * armor_mount_rotation(name).transpose();
-  if (name == ArmorName::outpost) {
-    // 前哨站竖直固定于地面，建轨剥离远距单帧 PnP 的 roll/pitch 噪声，仅保留纯水平 yaw。
+  if (name == ArmorName::outpost || upright_bootstrap) {
+    // 建轨剥离单帧 PnP 的 roll/pitch 噪声，仅保留纯水平 yaw，避免初始假倾角压低装甲板 z。
     const double car_yaw = tools::eulers(car_rotation, 2, 1, 0)[0];
     car_rotation = Eigen::AngleAxisd(car_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
   }

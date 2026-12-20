@@ -390,6 +390,12 @@ nlohmann::json build_frame_telemetry(FrameTelemetryInput & input)
       plan.fire_tx_execution_valid ? 1 : 0;
     data["planner_fire_tx_reference_clear"] =
       plan.fire_tx_reference_clear ? 1 : 0;
+    data["planner_fire_feedback_aligned"] =
+      plan.fire_feedback_aligned ? 1 : 0;
+    data["planner_fire_feedback_yaw_tolerance_deg"] =
+      plan.fire_feedback_yaw_tolerance_rad * RAD_TO_DEG;
+    data["planner_fire_pre_switch_clear"] =
+      plan.fire_pre_switch_clear ? 1 : 0;
     data["planner_solver_converged"] = plan.solver_converged ? 1 : 0;
     data["planner_mode"] = planner_mode_name;
     data["planner_main_yaw_solver_present"] = plan.main_yaw_solver_present;

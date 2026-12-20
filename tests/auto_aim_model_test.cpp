@@ -1002,6 +1002,39 @@ void test_fast_rollout_and_direct_projection_equivalence()
       "match_armor_with_prior must match match_armors");
   }
 }
+
+void test_upright_bootstrap_strips_single_frame_pnp_tilt()
+{
+  const auto now = std::chrono::steady_clock::now();
+  const std::vector<cv::Point2f> corners{
+    {640.0F, 520.0F}, {690.0F, 520.0F}, {690.0F, 550.0F}, {640.0F, 550.0F}};
+  auto_aim::Armor noisy(0, 0.95F, cv::Rect(640, 520, 50, 30), corners);
+  noisy.name = auto_aim::ArmorName::one;
+  noisy.type = auto_aim::ArmorType::small;
+  noisy.xyz_in_world << 3.3, 0.0, -0.17;
+  noisy.ypd_in_world = tools::xyz2ypd(noisy.xyz_in_world);
+  // 模拟切目标首帧单板 PnP 带 -8° 俯仰、-3° 滚转噪声（世界坐标系 +15° 装甲板安装角）。
+  noisy.ypr_in_world << -1.2, (15.0 - 8.0) * CV_PI / 180.0, -3.0 * CV_PI / 180.0;
+
+  Eigen::VectorXd p0 = Eigen::VectorXd::Constant(13, 0.05);
+  p0[5] = 0.25;
+  p0[11] = 0.01;
+  p0[12] = 0.01;
+
+  auto_aim::Target raw_target(noisy, now, 0.22, 4, p0, false);
+  auto_aim::Target upright_target(noisy, now, 0.22, 4, p0, true);
+
+  const auto x_raw = raw_target.ekf_x();
+  const auto x_up = upright_target.ekf_x();
+  require(std::hypot(x_raw[11], x_raw[12]) > 0.10,
+    "raw bootstrap must preserve PnP tilt for backward compatibility");
+  require(std::hypot(x_up[11], x_up[12]) < 1e-9,
+    "upright bootstrap must strip noisy single-frame PnP roll/pitch");
+  require(std::abs(x_up[4] - noisy.xyz_in_world.z()) < 1e-9,
+    "upright bootstrap must not shift center z from PnP pitch noise");
+  require(std::abs(upright_target.ekf().P(5, 5) - 0.25) < 1e-12,
+    "vertical velocity initial covariance must use dedicated tight variance");
+}
 }  // namespace
 
 int main()
@@ -1014,6 +1047,7 @@ int main()
   test_uvl_six_mps2_turnaround_convergence();
   test_uvl_pitch_jitter_ab_suite();
   test_fast_rollout_and_direct_projection_equivalence();
+  test_upright_bootstrap_strips_single_frame_pnp_tilt();
   std::cout << "auto_aim_model_test passed\n";
   return 0;
 }

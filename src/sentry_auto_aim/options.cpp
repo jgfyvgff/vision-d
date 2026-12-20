@@ -207,6 +207,18 @@ Options read_options(
         options.max_shoot_distance <= 0.0) {
         throw std::invalid_argument("max_shoot_distance must be positive and finite");
     }
+    options.fire_max_rate_hz = options.yaml["fire_max_rate_hz"]
+        ? options.yaml["fire_max_rate_hz"].as<double>() : 0.0;
+    options.fire_pulse_duration_ms = options.yaml["fire_pulse_duration_ms"]
+        ? options.yaml["fire_pulse_duration_ms"].as<double>() : 35.0;
+    if (!std::isfinite(options.fire_max_rate_hz) ||
+        options.fire_max_rate_hz < 0.0 || options.fire_max_rate_hz > 30.0) {
+        throw std::invalid_argument("fire_max_rate_hz must be in [0, 30]");
+    }
+    if (!std::isfinite(options.fire_pulse_duration_ms) ||
+        options.fire_pulse_duration_ms < 5.0 || options.fire_pulse_duration_ms > 500.0) {
+        throw std::invalid_argument("fire_pulse_duration_ms must be in [5, 500]");
+    }
     // 固定弹速时，瞄准和规划共用该值；串口反馈仍用于诊断下位机。
     options.use_configured_aim_speed =
         options.yaml["aim_bullet_speed_mps"].IsDefined();

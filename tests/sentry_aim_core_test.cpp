@@ -95,6 +95,32 @@ void test_command_policy()
     gate.planner_fire = true;
     gate.gimbal_sweep = true;
     require(!auto_aim::request_fire(gate), "sweep must always block fire");
+
+    const auto t0 = std::chrono::steady_clock::time_point{};
+    auto_aim::FireRateLimiter unlimited(0.0, 35.0);
+    require(unlimited.apply(true, t0) &&
+            unlimited.apply(true, t0 + std::chrono::milliseconds(10)) &&
+            !unlimited.apply(false, t0 + std::chrono::milliseconds(20)),
+            "zero max_rate_hz must pass raw fire through unchanged");
+
+    // 8 Hz -> 125 ms 周期、35 ms 脉宽：首帧立刻击发，35 ms 后拉低休眠，125 ms 后进入下一发。
+    auto_aim::FireRateLimiter limited(8.0, 35.0);
+    require(limited.apply(true, t0), "first allowed frame must fire immediately");
+    require(limited.apply(true, t0 + std::chrono::milliseconds(20)),
+            "pulse must remain high within pulse_duration_ms");
+    require(!limited.apply(true, t0 + std::chrono::milliseconds(35)),
+            "pulse must drop after pulse_duration_ms for feeder coast-down");
+    require(!limited.apply(true, t0 + std::chrono::milliseconds(110)),
+            "cooldown must hold fire low until next period");
+    require(limited.apply(true, t0 + std::chrono::milliseconds(125)),
+            "next pulse must start once period elapses");
+    // 脉冲中途上游关火必须立即截断，且短时间抖动恢复不得突破冷却周期连发。
+    require(!limited.apply(false, t0 + std::chrono::milliseconds(135)),
+            "raw_fire=false must immediately cut an active pulse");
+    require(!limited.apply(true, t0 + std::chrono::milliseconds(150)),
+            "brief re-enable within period must respect cooldown");
+    require(limited.apply(true, t0 + std::chrono::milliseconds(250)),
+            "fire must resume cleanly once full period elapses");
 }
 
 void test_shutdown_telemetry()

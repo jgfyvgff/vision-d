@@ -529,6 +529,34 @@ Planner::Planner(
   yaw_offset_ = tools::read<double>(yaml, "yaw_offset") / 57.3;
   pitch_offset_ = tools::read<double>(yaml, "pitch_offset") / 57.3;
   fire_thresh_ = tools::read<double>(yaml, "fire_thresh");
+  auto read_optional_tolerance_rad = [&](const char * key) {
+    const double deg = yaml[key].IsDefined() ? yaml[key].as<double>() : 0.0;
+    if (!std::isfinite(deg) || deg < 0.0 || deg > 10.0) {
+      throw std::invalid_argument(std::string(key) + " must be in [0, 10]");
+    }
+    return deg * 3.14159265358979323846 / 180.0;
+  };
+  fire_feedback_yaw_tolerance_rad_ =
+    read_optional_tolerance_rad("planner_fire_feedback_yaw_tolerance_deg");
+  fire_feedback_pitch_tolerance_rad_ =
+    read_optional_tolerance_rad("planner_fire_feedback_pitch_tolerance_deg");
+  fire_feedback_armor_width_ratio_ =
+    yaml["planner_fire_feedback_armor_width_ratio"].IsDefined()
+      ? yaml["planner_fire_feedback_armor_width_ratio"].as<double>() : 0.0;
+  if (!std::isfinite(fire_feedback_armor_width_ratio_) ||
+      fire_feedback_armor_width_ratio_ < 0.0 ||
+      fire_feedback_armor_width_ratio_ > 1.5) {
+    throw std::invalid_argument(
+      "planner_fire_feedback_armor_width_ratio must be in [0, 1.5]");
+  }
+  fire_stop_lead_ms_ = yaml["planner_fire_stop_lead_ms"].IsDefined()
+    ? yaml["planner_fire_stop_lead_ms"].as<double>() : 0.0;
+  if (!std::isfinite(fire_stop_lead_ms_) ||
+      fire_stop_lead_ms_ < 0.0 || fire_stop_lead_ms_ > 500.0) {
+    throw std::invalid_argument("planner_fire_stop_lead_ms must be in [0, 500]");
+  }
+  fire_allow_preview_switch_ = yaml["planner_fire_allow_preview_switch"].IsDefined()
+    ? yaml["planner_fire_allow_preview_switch"].as<bool>() : false;
   const double planner_switch_settle_tolerance_deg =
     yaml["planner_switch_settle_tolerance_deg"].IsDefined()
       ? yaml["planner_switch_settle_tolerance_deg"].as<double>() : 0.4;
@@ -1717,14 +1745,82 @@ void Planner::prepare_control_yaw(
         std::isfinite(plan.tx_to_raw_error_rad) &&
         plan.tx_to_raw_error_rad < fire_thresh_;
 
-    // 开火资格绑定实际 TX Yaw 执行路径和 Pitch 求解结果；RX 对准误差只保留为诊断数据。
-    plan.fire = plan.control && plan.fire_pitch_output_valid &&
-        target_reference_valid && tx_output_finite &&
+    constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+    constexpr double kAdaptiveMinRad = 0.25 * kDegToRad;
+    constexpr double kAdaptiveMaxRad = 2.5 * kDegToRad;
+    auto resolve_feedback_tol = [&](double fixed_rad, double armor_half_rad) {
+        double tol = fixed_rad;
+        if (fire_feedback_armor_width_ratio_ > 0.0 &&
+            std::isfinite(armor_half_rad) && armor_half_rad > 0.0) {
+            const double adaptive = std::clamp(
+                fire_feedback_armor_width_ratio_ * armor_half_rad,
+                kAdaptiveMinRad, kAdaptiveMaxRad);
+            tol = tol > 0.0 ? std::min(tol, adaptive) : adaptive;
+        }
+        return tol;
+    };
+    const double eff_yaw_tol_rad = resolve_feedback_tol(
+        fire_feedback_yaw_tolerance_rad_, plan.fire_feedback_armor_half_width_rad);
+    const double eff_pitch_tol_rad = resolve_feedback_tol(
+        fire_feedback_pitch_tolerance_rad_, plan.fire_feedback_armor_half_height_rad);
+    plan.fire_feedback_yaw_tolerance_rad = eff_yaw_tol_rad;
+    plan.fire_feedback_pitch_tolerance_rad = eff_pitch_tol_rad;
+
+    bool feedback_aligned = true;
+    if (eff_yaw_tol_rad > 0.0) {
+        feedback_aligned = feedback_aligned &&
+            plan.feedback_alignment_valid &&
+            std::isfinite(plan.feedback_yaw_error_rad) &&
+            std::abs(plan.feedback_yaw_error_rad) <= eff_yaw_tol_rad;
+    }
+    if (eff_pitch_tol_rad > 0.0) {
+        feedback_aligned = feedback_aligned &&
+            plan.feedback_alignment_valid &&
+            std::isfinite(plan.feedback_pitch_error_rad) &&
+            std::abs(plan.feedback_pitch_error_rad) <= eff_pitch_tol_rad;
+    }
+    plan.fire_feedback_aligned = feedback_aligned;
+
+    constexpr double kPlannerTargetStepMs = 2.0 * DT * 1000.0;
+    const double base_stop_window_ms = fire_allow_preview_switch_
+        ? kPlannerTargetStepMs
+        : (switch_preview_tx_enabled_
+               ? static_cast<double>(tx_replay_options_.preview_window_steps) * DT * 1000.0
+               : 0.0);
+    const double pre_switch_stop_ms = base_stop_window_ms + fire_stop_lead_ms_;
+    plan.fire_pre_switch_clear =
+        !(fire_stop_lead_ms_ > 0.0 &&
+          plan.preview_switch_step >= 1 &&
+          static_cast<double>(plan.preview_switch_step) * DT * 1000.0 <=
+              pre_switch_stop_ms + 1e-6);
+
+    const bool tx_phase_ready =
+        plan.tx_timeline_phase == 0 || plan.tx_settling_exited;
+    // 允许预览换板前半段续射：因云台存在响应延迟，tx_phase==1 前半段真实枪管仍稳稳指向旧板；
+    // 必须同时满足目标板未切换、真实反馈在装甲板门限内、TX MPC 有限以及 Pitch 锁稳。
+    const bool preview_switch_fire_allowed =
+        fire_allow_preview_switch_ &&
+        plan.tx_timeline_phase == 1 &&
+        !plan.tx_yaw_spike_suppressed &&
+        eff_yaw_tol_rad > 0.0 &&
+        plan.feedback_alignment_valid &&
+        (plan.tx_execution_path == TxExecutionPath::mpc_converged ||
+         plan.tx_execution_path == TxExecutionPath::mpc_unconverged_finite) &&
+        plan.tx_mpc_action_finite &&
+        std::isfinite(plan.command_target_pitch - plan.pitch) &&
+        std::abs(plan.command_target_pitch - plan.pitch) < fire_thresh_;
+    const bool normal_tracking_fire_ready =
+        tx_phase_ready &&
         plan.fire_tx_execution_valid && plan.fire_tx_reference_clear &&
-        plan.planner_target_armor_id == armor_id &&
-        (plan.tx_timeline_phase == 0 || plan.tx_settling_exited) &&
         std::isfinite(plan.fire_reference_error_rad) &&
         plan.fire_reference_error_rad < fire_thresh_;
+
+    // 开火资格绑定实际 TX Yaw 执行路径、Pitch 求解结果、当帧目标-反馈对准以及换板前提前停火门控。
+    plan.fire = plan.control && plan.fire_pitch_output_valid &&
+        target_reference_valid && tx_output_finite &&
+        plan.fire_feedback_aligned && plan.fire_pre_switch_clear &&
+        plan.planner_target_armor_id == armor_id &&
+        (normal_tracking_fire_ready || preview_switch_fire_allowed);
 }
 
 Plan Planner::plan(Target target, double bullet_speed)
@@ -2355,10 +2451,19 @@ Plan Planner::plan(
       armor_id ? fire_reference(0) : traj(0, 0) + yaw0;
     const double fire_pitch =
       armor_id ? fire_reference(1) : traj(2, 0);
-  plan.feedback_yaw_error_rad =
-    tools::limit_rad(fire_yaw - state.yaw);
-  plan.feedback_pitch_error_rad = fire_pitch - state.pitch;
-  plan.feedback_alignment_valid = true;
+    plan.feedback_yaw_error_rad =
+      tools::limit_rad(fire_yaw - state.yaw);
+    plan.feedback_pitch_error_rad = fire_pitch - state.pitch;
+    plan.feedback_alignment_valid = true;
+    if (std::isfinite(min_dist) && min_dist > 0.1) {
+      const double armor_half_width_m =
+        target.armor_type == ArmorType::big ? 0.115 : 0.0675;
+      constexpr double kArmorHalfHeightM = 0.0625;
+      plan.fire_feedback_armor_half_width_rad =
+        std::atan2(armor_half_width_m, min_dist);
+      plan.fire_feedback_armor_half_height_rad =
+        std::atan2(kArmorHalfHeightM, min_dist);
+    }
     plan.preview_switch_step = preview_switch_step;
     plan.preview_switch_id = preview_switch_id;
     plan.yaw_solver_status = yaw_status;

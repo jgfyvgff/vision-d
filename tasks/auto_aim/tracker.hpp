@@ -253,8 +253,11 @@ private:
   double standard_initial_center_yaw_variance_;
   // 新增 SO(3) roll/pitch 局部误差的初始方差，单位 rad²。
   double standard_initial_tilt_variance_;
-  // 标准四装甲捕获时的平移速度初始方差，单位 m²/s²。
+  // 建轨首帧剥离单板 PnP roll/pitch 噪声，从纯水平 yaw 起步（仍允许后续 EKF 跟踪坡度）。
+  bool standard_upright_bootstrap_enabled_;
+  // 标准四装甲捕获时的水平/垂直平移速度初始方差，单位 m²/s²。
   double standard_initial_velocity_variance_;
+  double standard_initial_vertical_velocity_variance_;
   // 标准四装甲捕获时的角速度初始方差，单位 (rad/s)²。
   double standard_initial_angular_velocity_variance_;
   // 捕获后累计多少次有效更新才启用图像选板门；0 表示保持原有立即启用行为。

@@ -184,10 +184,17 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
   standard_initial_tilt_variance_ = yaml["standard_initial_tilt_variance"].IsDefined()
                                       ? yaml["standard_initial_tilt_variance"].as<double>()
                                       : 0.25;
+  standard_upright_bootstrap_enabled_ = yaml["standard_upright_bootstrap_enabled"].IsDefined()
+                                          ? yaml["standard_upright_bootstrap_enabled"].as<bool>()
+                                          : false;
   standard_initial_velocity_variance_ =
     yaml["standard_initial_velocity_variance"].IsDefined()
       ? yaml["standard_initial_velocity_variance"].as<double>()
       : 64.0;
+  standard_initial_vertical_velocity_variance_ =
+    yaml["standard_initial_vertical_velocity_variance"].IsDefined()
+      ? yaml["standard_initial_vertical_velocity_variance"].as<double>()
+      : standard_initial_velocity_variance_;
   standard_initial_angular_velocity_variance_ =
     yaml["standard_initial_angular_velocity_variance"].IsDefined()
       ? yaml["standard_initial_angular_velocity_variance"].as<double>()
@@ -314,6 +321,8 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
     standard_initial_tilt_variance_ <= 0.0 ||
     !std::isfinite(standard_initial_velocity_variance_) ||
     standard_initial_velocity_variance_ <= 0 ||
+    !std::isfinite(standard_initial_vertical_velocity_variance_) ||
+    standard_initial_vertical_velocity_variance_ <= 0 ||
     !std::isfinite(standard_initial_angular_velocity_variance_) ||
     standard_initial_angular_velocity_variance_ <= 0)
   {
@@ -727,12 +736,13 @@ void Tracker::update_candidate_target(
         Eigen::VectorXd covariance{{
           standard_initial_position_variance_, standard_initial_velocity_variance_,
           standard_initial_position_variance_, standard_initial_velocity_variance_,
-          standard_initial_position_variance_, standard_initial_velocity_variance_,
+          standard_initial_position_variance_, standard_initial_vertical_velocity_variance_,
           standard_initial_center_yaw_variance_, standard_initial_angular_velocity_variance_,
           standard_radius_variance_, standard_radius_delta_variance_,
           standard_height_delta_variance_, standard_initial_tilt_variance_,
           standard_initial_tilt_variance_}};
-        candidate_target_ = Target(observed, t, standard_radius_, 4, covariance);
+        candidate_target_ = Target(
+          observed, t, standard_radius_, 4, covariance, standard_upright_bootstrap_enabled_);
         candidate_geometry_branch_ = "standard_four";
         candidate_target_.set_process_noise_variances(
           standard_translation_acceleration_variance_, standard_angular_acceleration_variance_);
@@ -1140,7 +1150,7 @@ std::optional<std::pair<Target, Armor>> Tracker::build_joint_standard_target(
   const Eigen::VectorXd covariance{{
     standard_initial_position_variance_, standard_initial_velocity_variance_,
     standard_initial_position_variance_, standard_initial_velocity_variance_,
-    standard_initial_position_variance_, standard_initial_velocity_variance_,
+    standard_initial_position_variance_, standard_initial_vertical_velocity_variance_,
     standard_initial_center_yaw_variance_, standard_initial_angular_velocity_variance_,
     standard_radius_variance_, standard_radius_delta_variance_,
     standard_height_delta_variance_, standard_initial_tilt_variance_,
@@ -1183,7 +1193,7 @@ std::optional<std::pair<Target, Armor>> Tracker::build_joint_standard_target(
           other->points.size() != 4) continue;
       for (const int neighbor_id : {1, 3}) {
         try {
-          Target fitted(seed, t, standard_radius_, 4, covariance);
+          Target fitted(seed, t, standard_radius_, 4, covariance, standard_upright_bootstrap_enabled_);
           fitted.set_process_noise_variances(
             standard_translation_acceleration_variance_,
             standard_angular_acceleration_variance_);
@@ -1335,12 +1345,12 @@ bool Tracker::set_target(
       Eigen::VectorXd P0_dig{
         {standard_initial_position_variance_, standard_initial_velocity_variance_,
          standard_initial_position_variance_, standard_initial_velocity_variance_,
-         standard_initial_position_variance_, standard_initial_velocity_variance_,
+         standard_initial_position_variance_, standard_initial_vertical_velocity_variance_,
          standard_initial_center_yaw_variance_,
          standard_initial_angular_velocity_variance_, standard_radius_variance_,
          standard_radius_delta_variance_, standard_height_delta_variance_,
          standard_initial_tilt_variance_, standard_initial_tilt_variance_}};
-      target_ = Target(armor, t, standard_radius_, 4, P0_dig);
+      target_ = Target(armor, t, standard_radius_, 4, P0_dig, standard_upright_bootstrap_enabled_);
       target_.set_process_noise_variances(
         standard_translation_acceleration_variance_, standard_angular_acceleration_variance_);
       if (standard_geometry_constraint_) {

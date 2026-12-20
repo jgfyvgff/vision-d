@@ -57,6 +57,8 @@ struct Options
     double camera_exposure_ms = 0.0;
     long long serial_send_to_image_offset_us = 0;
     double max_shoot_distance = 0.0;
+    double fire_max_rate_hz = 0.0;
+    double fire_pulse_duration_ms = 35.0;
     bool use_configured_aim_speed = false;
     double configured_aim_speed = 0.0;
     double aim_lateral_velocity_tau_ms = 0.0;

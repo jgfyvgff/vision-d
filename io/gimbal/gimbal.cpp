@@ -98,6 +98,8 @@ Gimbal::Gimbal(const std::string & config_path)
     ? yaml["gimbal_command_timeout_ms"].as<int>() : 50;
   pitch_positive_up_ = yaml["gimbal_pitch_positive_up"]
     ? yaml["gimbal_pitch_positive_up"].as<bool>() : false;
+  tx_include_feedforward_ = yaml["gimbal_tx_include_feedforward"]
+    ? yaml["gimbal_tx_include_feedforward"].as<bool>() : true;
   if (baudrate < 1200U || baudrate > 4000000U || !std::isfinite(command_tx_hz) ||
       command_tx_hz < 1.0 || command_tx_hz > 2000.0 || command_timeout_ms < 1 ||
       command_timeout_ms > 1000) {
@@ -198,7 +200,8 @@ bool Gimbal::send(io::VisionToGimbal command)
 
 bool Gimbal::send_impl(const VisionToGimbal & command, bool periodic)
 {
-  const auto encoded = encode_vision_to_gimbal(command, pitch_positive_up_);
+  const auto encoded = encode_vision_to_gimbal(
+    command, pitch_positive_up_, tx_include_feedforward_);
   if (!encoded) {
     std::uint64_t failures = 0;
     {
@@ -213,8 +216,8 @@ bool Gimbal::send_impl(const VisionToGimbal & command, bool periodic)
 
   try {
     // 协议要求整帧一次写出；部分写入不能记作成功 TX 事件。
-    const auto written = serial_.write(encoded->bytes.data(), encoded->bytes.size());
-    if (written != encoded->bytes.size()) {
+    const auto written = serial_.write(encoded->bytes.data(), encoded->length);
+    if (written != encoded->length) {
       std::uint64_t failures = 0;
       {
         std::lock_guard<std::mutex> lock(tx_mutex_);
@@ -223,7 +226,7 @@ bool Gimbal::send_impl(const VisionToGimbal & command, bool periodic)
       if (!periodic || failures == 1 || failures % 1000 == 0) {
         tools::logger()->warn(
           "[Gimbal] Partial serial write: {}/{} bytes (failures={})", written,
-          encoded->bytes.size(), failures);
+          encoded->length, failures);
       }
       return false;
     }
@@ -289,7 +292,7 @@ void Gimbal::start_periodic_tx()
 
 bool Gimbal::update_latest_command(const VisionToGimbal & command)
 {
-  if (!encode_vision_to_gimbal(command)) {
+  if (!encode_vision_to_gimbal(command, pitch_positive_up_, tx_include_feedforward_)) {
     tools::logger()->warn("[Gimbal] Refusing invalid latest command.");
     return false;
   }
