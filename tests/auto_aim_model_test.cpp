@@ -67,7 +67,8 @@ void test_so3_target_state()
   const auto now = std::chrono::steady_clock::now();
   auto_aim::Target target(armor, now, 0.2, 4, covariance);
   const Eigen::VectorXd state = target.ekf_x();
-  require(state.size() == 13, "target state must include all SO(3) components");
+  require(state.size() == auto_aim::Target::kStateSize, "target state must include all extended SO(3) components");
+  require(state.tail<6>().isZero(0.0), "13-dim legacy P0 must keep extended geometry states zero");
   require(std::abs(state[11]) > 1e-3, "target state must retain pitch");
   require(std::abs(state[12]) > 1e-3, "target state must retain roll");
   const Eigen::Matrix3d observed_rotation =
@@ -1035,6 +1036,129 @@ void test_upright_bootstrap_strips_single_frame_pnp_tilt()
   require(std::abs(upright_target.ekf().P(5, 5) - 0.25) < 1e-12,
     "vertical velocity initial covariance must use dedicated tight variance");
 }
+
+void test_uvl_eccentric_and_four_distinct_heights()
+{
+  auto_aim::Solver solver("configs/sentry_srm.yaml");
+  const Eigen::Vector3d true_center(3.2, 0.0, -0.15);
+  // 完全复现 Bevy asymmetric 构型：偏心 (ox=+3, oy=-2) cm + 四板全不等半径 + 四板全不等高。
+  const std::array<double, 4> true_r{0.28, 0.21, 0.24, 0.31};
+  const double true_ox = 0.03;
+  const double true_oy = -0.02;
+  const std::array<double, 4> true_z{0.0, -0.08, -0.04, -0.10};
+  const double true_omega = 7.5;
+  const Eigen::Matrix3d mount_rot =
+    Eigen::AngleAxisd(15.0 * CV_PI / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+
+  auto true_armor_pose = [&](double car_yaw, int id) -> std::pair<Eigen::Vector3d, Eigen::Matrix3d> {
+    const double local_yaw = id * (CV_PI / 2.0);
+    const double radius = true_r[static_cast<std::size_t>(id)];
+    const Eigen::Matrix3d car_rot =
+      Eigen::AngleAxisd(car_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    const Eigen::Vector3d local_pos(
+      true_ox - radius * std::cos(local_yaw),
+      true_oy - radius * std::sin(local_yaw),
+      true_z[static_cast<std::size_t>(id)]);
+    const Eigen::Vector3d world_pos = true_center + car_rot * local_pos;
+    const Eigen::Matrix3d armor_rot =
+      car_rot * Eigen::AngleAxisd(local_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() * mount_rot;
+    return {world_pos, armor_rot};
+  };
+
+  auto run_sim = [&](double ecc_var, double asym_h_var, double asym_r_var) {
+    auto now = std::chrono::steady_clock::now();
+    const auto init_pose = true_armor_pose(0.0, 0);
+    const std::vector<cv::Point2f> placeholder{
+      {0.0F, 0.0F}, {100.0F, 0.0F}, {100.0F, 50.0F}, {0.0F, 50.0F}};
+    auto_aim::Armor seed(0, 0.9F, cv::Rect(0, 0, 100, 50), placeholder);
+    seed.name = auto_aim::ArmorName::four;
+    seed.type = auto_aim::ArmorType::small;
+    seed.priority = auto_aim::ArmorPriority::first;
+    seed.xyz_in_world = init_pose.first;
+    seed.ypr_in_world = tools::eulers(init_pose.second, 2, 1, 0);
+    seed.ypd_in_world = tools::xyz2ypd(seed.xyz_in_world);
+    seed.yaw_raw = seed.ypr_in_world[0];
+
+    Eigen::VectorXd p0(auto_aim::Target::kStateSize);
+    p0 << 0.1, 4.0, 0.1, 4.0, 0.05, 0.25, 0.2, 50.0,
+          0.005, 0.005, 0.005, 0.002, 0.002,
+          ecc_var, ecc_var, asym_h_var, asym_h_var, asym_r_var, asym_r_var;
+    auto_aim::Target target(seed, now, 0.22, 4, p0, true);
+    target.set_awakening_process_noise({20.0, 20.0, 0.1}, 30.0, 1e-7, 1e-7, 5e-4);
+    target.set_uvl_noise_model(0.1, 0.2, 0.3);
+
+    const double cam_yaw = std::atan2(true_center.y(), true_center.x());
+    const double cam_pitch = -std::atan2(true_center.z(), std::hypot(true_center.x(), true_center.y()));
+    const Eigen::Quaterniond gimbal_q(
+      Eigen::AngleAxisd(cam_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+      Eigen::AngleAxisd(cam_pitch, Eigen::Vector3d::UnitY()).toRotationMatrix());
+    solver.set_gimbal_to_world(gimbal_q);
+
+    double armor_pos_err_sum = 0.0;
+    int eval_count = 0;
+    constexpr double kDt = 0.01;
+    for (int step = 0; step < 350; ++step) {
+      const double car_yaw = step * kDt * true_omega;
+      if (step > 0) {
+        now += std::chrono::milliseconds(10);
+        target.predict(now);
+      }
+      std::vector<auto_aim::Armor> obs_storage;
+      std::vector<std::pair<const auto_aim::Armor *, int>> obs_ptrs;
+      const Eigen::Vector2d to_cam = Eigen::Vector2d(-true_center.x(), -true_center.y()).normalized();
+      for (int id = 0; id < 4; ++id) {
+        const double a_yaw = car_yaw + id * (CV_PI / 2.0);
+        const Eigen::Vector2d normal(-std::cos(a_yaw), -std::sin(a_yaw));
+        if (normal.dot(to_cam) < 0.45) continue;
+        const auto pose = true_armor_pose(car_yaw, id);
+        auto corners = solver.reproject_armor_pose(pose.first, pose.second, seed.type);
+        if (corners.size() != 4) continue;
+        obs_storage.emplace_back(0, 0.95F, cv::Rect(), corners);
+        obs_storage.back().points = corners;
+        obs_ptrs.emplace_back(nullptr, id);
+      }
+      for (std::size_t k = 0; k < obs_storage.size(); ++k) {
+        obs_ptrs[k].first = &obs_storage[k];
+      }
+      if (!obs_ptrs.empty()) {
+        target.update_uvl(obs_ptrs, solver, 5, 20.0);
+      }
+      if (step >= 220) {
+        const auto pred = target.armor_xyza_list();
+        for (int id = 0; id < 4; ++id) {
+          const auto truth = true_armor_pose(car_yaw, id);
+          armor_pos_err_sum += (pred[static_cast<std::size_t>(id)].head<3>() - truth.first).norm();
+          ++eval_count;
+        }
+      }
+    }
+    return std::make_pair(target.ekf_x(), armor_pos_err_sum / std::max(1, eval_count));
+  };
+
+  const auto [x_legacy, err_legacy] = run_sim(0.0, 0.0, 0.0);
+  const auto [x_ext, err_ext] = run_sim(0.0025, 0.005, 0.005);
+  std::cout << "  [Asym19] legacy_err=" << err_legacy << "m ext_err=" << err_ext << "m"
+            << " | ox=" << x_ext[13] << " oy=" << x_ext[14]
+            << " r=[" << x_ext[8] << "," << (x_ext[8] + x_ext[9]) << ","
+            << (x_ext[8] + x_ext[17]) << "," << (x_ext[8] + x_ext[9] + x_ext[18]) << "]"
+            << " z=[0," << x_ext[10] << "," << x_ext[15] << "," << (x_ext[10] + x_ext[16]) << "]\n";
+
+  require(x_legacy.tail<6>().isZero(0.0),
+    "disabled extended variances must keep states 13..18 strictly zero");
+  require(std::abs(x_ext[13] - true_ox) < 0.01 && std::abs(x_ext[14] - true_oy) < 0.01,
+    "19-dim EKF must converge body-frame eccentricity (ox, oy) within 1 cm");
+  require(std::abs(x_ext[8] - true_r[0]) < 0.01 &&
+          std::abs((x_ext[8] + x_ext[9]) - true_r[1]) < 0.01 &&
+          std::abs((x_ext[8] + x_ext[17]) - true_r[2]) < 0.01 &&
+          std::abs((x_ext[8] + x_ext[9] + x_ext[18]) - true_r[3]) < 0.01,
+    "19-dim EKF must converge all 4 distinct armor radii within 1 cm");
+  require(std::abs(x_ext[10] - true_z[1]) < 0.01 &&
+          std::abs(x_ext[15] - true_z[2]) < 0.01 &&
+          std::abs((x_ext[10] + x_ext[16]) - true_z[3]) < 0.01,
+    "19-dim EKF must converge all 4 distinct armor heights within 1 cm");
+  require(err_ext < 0.008 && err_ext < err_legacy * 0.2,
+    "19-dim EKF must drastically beat legacy 13-dim EKF on full asymmetric target");
+}
 }  // namespace
 
 int main()
@@ -1048,6 +1172,7 @@ int main()
   test_uvl_pitch_jitter_ab_suite();
   test_fast_rollout_and_direct_projection_equivalence();
   test_upright_bootstrap_strips_single_frame_pnp_tilt();
+  test_uvl_eccentric_and_four_distinct_heights();
   std::cout << "auto_aim_model_test passed\n";
   return 0;
 }

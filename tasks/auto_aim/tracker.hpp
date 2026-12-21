@@ -155,10 +155,12 @@ struct UVLFrameTrace
   int eligible_lightbar_count = 0;
   int duplicate_lightbar_count = 0;
   int independent_factor_count = 0;
-  std::array<double, 13> state_before{};
-  std::array<double, 13> state_after{};
+  std::array<double, static_cast<std::size_t>(Target::kStateSize)> state_before{};
+  std::array<double, static_cast<std::size_t>(Target::kStateSize)> state_after{};
   // 保存与 state_before 同一时刻的先验协方差，供离线逐因子反事实回放。
-  std::array<std::array<double, 13>, 13> covariance_before{};
+  std::array<
+    std::array<double, static_cast<std::size_t>(Target::kStateSize)>,
+    static_cast<std::size_t>(Target::kStateSize)> covariance_before{};
   std::vector<UVLFactorTrace> factors;
   // 记录实际送入滤波器的像素端点，便于检查两套检测器是否命中同一物理灯条。
   std::vector<UVLBarObservation> observed_bars;
@@ -249,6 +251,10 @@ private:
   double standard_radius_variance_;
   double standard_radius_delta_variance_;
   double standard_height_delta_variance_;
+  // 可选四板偏心量 (ox, oy)、对板高度差 (dh20, dh31) 与对板半径差 (dr20, dr31) 的初始方差（m²；0 表示关闭）。
+  double standard_eccentricity_variance_ = 0.0;
+  double standard_asymmetric_height_variance_ = 0.0;
+  double standard_asymmetric_radius_variance_ = 0.0;
   double standard_initial_position_variance_;
   double standard_initial_center_yaw_variance_;
   // 新增 SO(3) roll/pitch 局部误差的初始方差，单位 rad²。

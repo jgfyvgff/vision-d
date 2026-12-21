@@ -90,7 +90,12 @@ struct TargetUpdateTrace
 class Target
 {
 public:
-  static constexpr Eigen::Index kStateSize = 13;
+  static constexpr Eigen::Index kLegacyStateSize = 13;
+  // 19 维状态：[x,vx,y,vy,z,vz,rot_z,w,r,l,h,rot_y,rot_x,ox,oy,dh20,dh31,dr20,dr31]
+  // 其中 ox/oy 为四板垂直交点相对旋转轴的车体系偏心（m），
+  // dh20=z2-z0、dh31=z3-z1（m），dr20=r2-r0、dr31=r3-r1（m）。
+  // 默认扩展先验方差均为 0 时严格退化为等价的 13 维对称模型。
+  static constexpr Eigen::Index kStateSize = 19;
   static constexpr Eigen::Index kMeasurementSize = 6;
   // 状态姿态用旋转向量存储在 rot_x/rot_y/rot_z 三个分散索引中，EKF 增量按 SO(3) 右乘注入。
   ArmorName name;
@@ -253,6 +258,9 @@ private:
   Eigen::Vector3d q_xyz_body_{30.0, 30.0, 1.0};
   double q_yaw_ = 30.0;
   double q_radius_ = 1e-7;
+  bool eccentricity_enabled_ = false;
+  bool asymmetric_height_enabled_ = false;
+  bool asymmetric_radius_enabled_ = false;
   double q_height_ = 1e-7;
   double q_wpr_ = 0.1;
   double uvl_sigma_angle_ = 0.1;
@@ -268,6 +276,8 @@ private:
   double last_positive_predict_dt_s_ = 0.011;
   double planar_q_scale_ = 1.0;
   double yaw_q_scale_ = 1.0;
+  // 水平速度变化率有符号向量 EMA（m/s²），用于在强平动加减速/折返瞬间冻结偏心量 (ox, oy) 更新。
+  Eigen::Vector2d planar_accel_ema_ = Eigen::Vector2d::Zero();
 
   bool update_ypda(
     const Armor & armor, int id,

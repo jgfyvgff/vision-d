@@ -670,6 +670,12 @@ nlohmann::json build_frame_telemetry(FrameTelemetryInput & input)
       data["tracker_dz_m"] = x[10];
       data["tracker_rot_y_component_rad"] = x[11];
       data["tracker_rot_x_component_rad"] = x[12];
+      data["tracker_offset_x_m"] = x.size() > 13 ? x[13] : 0.0;
+      data["tracker_offset_y_m"] = x.size() > 14 ? x[14] : 0.0;
+      data["tracker_dz2_m"] = x.size() > 15 ? x[15] : 0.0;
+      data["tracker_dz3_m"] = x.size() > 16 ? x[16] : 0.0;
+      data["tracker_dr20_m"] = x.size() > 17 ? x[17] : 0.0;
+      data["tracker_dr31_m"] = x.size() > 18 ? x[18] : 0.0;
       data["tracker_last_armor_id"] = target.last_id;
       const auto & metrics = target.ekf().data;
       for (const char * key : {

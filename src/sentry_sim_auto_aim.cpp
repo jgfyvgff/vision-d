@@ -421,6 +421,14 @@ int run(int argc, char * argv[])
         row["ekf_r"] = x[8];
         row["ekf_l"] = x[9];
         row["ekf_h"] = x[10];
+        if (x.size() >= 19) {
+          row["ekf_ox"] = x[13];
+          row["ekf_oy"] = x[14];
+          row["ekf_dh20"] = x[15];
+          row["ekf_dh31"] = x[16];
+          row["ekf_dr20"] = x[17];
+          row["ekf_dr31"] = x[18];
+        }
         if (ekf.P.rows() >= 4 && ekf.P.cols() >= 4) {
           row["ekf_pvx"] = ekf.P(1, 1);
           row["ekf_pvy"] = ekf.P(3, 3);

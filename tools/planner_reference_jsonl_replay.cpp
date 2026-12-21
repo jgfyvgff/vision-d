@@ -1166,8 +1166,8 @@ Eigen::VectorXd tracker_state(const Json & row)
     ? 2.0 * quaternion.vec()
     : (angle / sin_half) * quaternion.vec();
 
-  Eigen::VectorXd state(auto_aim::Target::kStateSize);
-  state <<
+  Eigen::VectorXd state = Eigen::VectorXd::Zero(auto_aim::Target::kStateSize);
+  state.head<auto_aim::Target::kLegacyStateSize>() <<
     row.at("tracker_x_m").get<double>(),
     row.at("tracker_vx_mps").get<double>(),
     row.at("tracker_y_m").get<double>(),
@@ -1181,6 +1181,24 @@ Eigen::VectorXd tracker_state(const Json & row)
     row.at("tracker_dz_m").get<double>(),
     row.at("tracker_rot_y_component_rad").get<double>(),
     row.at("tracker_rot_x_component_rad").get<double>();
+  if (row.contains("tracker_offset_x_m") && row.at("tracker_offset_x_m").is_number()) {
+    state[13] = row.at("tracker_offset_x_m").get<double>();
+  }
+  if (row.contains("tracker_offset_y_m") && row.at("tracker_offset_y_m").is_number()) {
+    state[14] = row.at("tracker_offset_y_m").get<double>();
+  }
+  if (row.contains("tracker_dz2_m") && row.at("tracker_dz2_m").is_number()) {
+    state[15] = row.at("tracker_dz2_m").get<double>();
+  }
+  if (row.contains("tracker_dz3_m") && row.at("tracker_dz3_m").is_number()) {
+    state[16] = row.at("tracker_dz3_m").get<double>();
+  }
+  if (row.contains("tracker_dr20_m") && row.at("tracker_dr20_m").is_number()) {
+    state[17] = row.at("tracker_dr20_m").get<double>();
+  }
+  if (row.contains("tracker_dr31_m") && row.at("tracker_dr31_m").is_number()) {
+    state[18] = row.at("tracker_dr31_m").get<double>();
+  }
   return state;
 }
 

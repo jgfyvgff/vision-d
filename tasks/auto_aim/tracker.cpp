@@ -175,6 +175,17 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
   standard_height_delta_variance_ = yaml["standard_height_delta_variance"].IsDefined()
                                       ? yaml["standard_height_delta_variance"].as<double>()
                                       : 1.0;
+  standard_eccentricity_variance_ = yaml["standard_eccentricity_variance"].IsDefined()
+                                      ? yaml["standard_eccentricity_variance"].as<double>()
+                                      : 0.0;
+  standard_asymmetric_height_variance_ =
+    yaml["standard_asymmetric_height_variance"].IsDefined()
+      ? yaml["standard_asymmetric_height_variance"].as<double>()
+      : 0.0;
+  standard_asymmetric_radius_variance_ =
+    yaml["standard_asymmetric_radius_variance"].IsDefined()
+      ? yaml["standard_asymmetric_radius_variance"].as<double>()
+      : 0.0;
   standard_initial_position_variance_ = yaml["standard_initial_position_variance"].IsDefined()
                                          ? yaml["standard_initial_position_variance"].as<double>()
                                          : 1.0;
@@ -314,6 +325,11 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
     !valid_radius(base_radius_) || !valid_radius(standard_radius_) ||
     standard_radius_variance_ <= 0 || standard_radius_delta_variance_ <= 0 ||
     standard_height_delta_variance_ <= 0 ||
+    !std::isfinite(standard_eccentricity_variance_) || standard_eccentricity_variance_ < 0.0 ||
+    !std::isfinite(standard_asymmetric_height_variance_) ||
+    standard_asymmetric_height_variance_ < 0.0 ||
+    !std::isfinite(standard_asymmetric_radius_variance_) ||
+    standard_asymmetric_radius_variance_ < 0.0 ||
     !std::isfinite(standard_initial_position_variance_) || standard_initial_position_variance_ <= 0.0 ||
     !std::isfinite(standard_initial_center_yaw_variance_) ||
     standard_initial_center_yaw_variance_ <= 0.0 ||
@@ -740,7 +756,10 @@ void Tracker::update_candidate_target(
           standard_initial_center_yaw_variance_, standard_initial_angular_velocity_variance_,
           standard_radius_variance_, standard_radius_delta_variance_,
           standard_height_delta_variance_, standard_initial_tilt_variance_,
-          standard_initial_tilt_variance_}};
+          standard_initial_tilt_variance_,
+          standard_eccentricity_variance_, standard_eccentricity_variance_,
+          standard_asymmetric_height_variance_, standard_asymmetric_height_variance_,
+          standard_asymmetric_radius_variance_, standard_asymmetric_radius_variance_}};
         candidate_target_ = Target(
           observed, t, standard_radius_, 4, covariance, standard_upright_bootstrap_enabled_);
         candidate_geometry_branch_ = "standard_four";
@@ -1154,7 +1173,10 @@ std::optional<std::pair<Target, Armor>> Tracker::build_joint_standard_target(
     standard_initial_center_yaw_variance_, standard_initial_angular_velocity_variance_,
     standard_radius_variance_, standard_radius_delta_variance_,
     standard_height_delta_variance_, standard_initial_tilt_variance_,
-    standard_initial_tilt_variance_}};
+    standard_initial_tilt_variance_,
+    standard_eccentricity_variance_, standard_eccentricity_variance_,
+    standard_asymmetric_height_variance_, standard_asymmetric_height_variance_,
+    standard_asymmetric_radius_variance_, standard_asymmetric_radius_variance_}};
   const auto ordered_corner_rms = [this](const Armor & observed, const Target & fitted, int id) {
     const auto predicted = fitted.armor_xyza_list();
     if (id < 0 || static_cast<std::size_t>(id) >= predicted.size() ||
@@ -1349,7 +1371,10 @@ bool Tracker::set_target(
          standard_initial_center_yaw_variance_,
          standard_initial_angular_velocity_variance_, standard_radius_variance_,
          standard_radius_delta_variance_, standard_height_delta_variance_,
-         standard_initial_tilt_variance_, standard_initial_tilt_variance_}};
+         standard_initial_tilt_variance_, standard_initial_tilt_variance_,
+         standard_eccentricity_variance_, standard_eccentricity_variance_,
+         standard_asymmetric_height_variance_, standard_asymmetric_height_variance_,
+         standard_asymmetric_radius_variance_, standard_asymmetric_radius_variance_}};
       target_ = Target(armor, t, standard_radius_, 4, P0_dig, standard_upright_bootstrap_enabled_);
       target_.set_process_noise_variances(
         standard_translation_acceleration_variance_, standard_angular_acceleration_variance_);
