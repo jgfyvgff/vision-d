@@ -22,6 +22,17 @@ Aimer::Aimer(const std::string & config_path)
   comming_angle_ = yaml["comming_angle"].as<double>() / 57.3;  // degree to rad
   leaving_angle_ = yaml["leaving_angle"].as<double>() / 57.3;  // degree to rad
   decision_speed_ = yaml["decision_speed"].as<double>();
+  if (yaml["yaw_to_center"].IsDefined())
+    yaw_to_center_ = yaml["yaw_to_center"].as<bool>();
+  if (yaml["yaw_center_tau"].IsDefined())
+    yaw_center_tau_ = yaml["yaw_center_tau"].as<double>();
+  if (yaml["yaw_center_max_rate"].IsDefined())
+    yaw_center_max_rate_ = yaml["yaw_center_max_rate"].as<double>() / 57.3;
+  if (
+    !std::isfinite(yaw_center_tau_) || yaw_center_tau_ < 0.0 ||
+    !std::isfinite(yaw_center_max_rate_) || yaw_center_max_rate_ < 0.0) {
+    throw std::invalid_argument("Invalid yaw_center_tau or yaw_center_max_rate configuration");
+  }
   ballistic_resistance_ = yaml["ballistic_resistance"].IsDefined()
                             ? yaml["ballistic_resistance"].as<double>()
                             : 0.092;
@@ -225,7 +236,29 @@ io::Command Aimer::aim_impl(
 
   // 计算最终角度
   Eigen::Vector3d final_xyz = debug_aim_point.xyza.head(3);
-  double yaw = std::atan2(final_xyz.y(), final_xyz.x()) + yaw_offset_;
+
+  // yaw_to_center: yaw 对准整车旋转中心，pitch 仍使用装甲板瞄准点。
+  Eigen::Vector3d yaw_xyz = final_xyz;
+  if (yaw_to_center_) {
+    auto center_target = target;
+    auto center_time = future + std::chrono::microseconds(
+      static_cast<int>(current_traj.fly_time * 1e6));
+    // 低通会带来 tau 的滞后，提前预测 tau，抵消匀速目标下的相位滞后。
+    if (yaw_center_tau_ > 0.0)
+      center_time += std::chrono::microseconds(
+        static_cast<int>(yaw_center_tau_ * 1e6));
+    center_target.predict_state_only(center_time);
+    const auto center_x = center_target.ekf_x();
+    yaw_xyz = {center_x[0], center_x[2], center_x[4]};
+  }
+
+  double yaw = std::atan2(yaw_xyz.y(), yaw_xyz.x()) + yaw_offset_;
+
+  // 中心由 EKF 按帧更新，直接透传给高频指令线程会放大帧间跳变。
+  if (yaw_to_center_ && (yaw_center_tau_ > 0.0 || yaw_center_max_rate_ > 0.0)) {
+    yaw = yaw_center_filter_.apply(
+      yaw, std::chrono::steady_clock::now(), yaw_center_tau_, yaw_center_max_rate_);
+  }
   double pitch = -(current_traj.pitch + pitch_offset_);  //世界坐标系下pitch向上为负
   debug_prediction_dt = final_prediction_dt;
   debug_fly_time = current_traj.fly_time;

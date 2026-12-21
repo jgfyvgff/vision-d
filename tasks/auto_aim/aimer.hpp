@@ -10,6 +10,7 @@
 #include "io/command.hpp"
 #include "io/shoot_mode.hpp"
 #include "target.hpp"
+#include "yaw_center_filter.hpp"
 
 namespace auto_aim
 {
@@ -89,6 +90,12 @@ private:
   int lock_id_ = -1;
   bool high_speed_mode_ = false;
   double decision_speed_;
+
+  // 重装：yaw 对准整车旋转中心，pitch 仍使用装甲板瞄准点。
+  bool yaw_to_center_ = false;
+  double yaw_center_tau_ = 0.03;
+  double yaw_center_max_rate_ = 120.0 / 57.3;
+  YawCenterFilter yaw_center_filter_;
 
   AimPoint choose_aim_point(
     const Target & target, int & lock_id, bool use_high_speed_mode) const;

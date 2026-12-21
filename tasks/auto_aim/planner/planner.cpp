@@ -559,6 +559,17 @@ Planner::Planner(
   if (!std::isfinite(tx_mpc_rho_) || tx_mpc_rho_ <= 0.0 || tx_mpc_rho_ > 1e4) {
     throw std::invalid_argument("planner_tx_mpc_rho must be finite and in (0, 10000]");
   }
+  if (yaml["yaw_to_center"].IsDefined())
+    yaw_to_center_ = yaml["yaw_to_center"].as<bool>();
+  if (yaml["yaw_center_tau"].IsDefined())
+    yaw_center_tau_ = yaml["yaw_center_tau"].as<double>();
+  if (yaml["yaw_center_max_rate"].IsDefined())
+    yaw_center_max_rate_ = yaml["yaw_center_max_rate"].as<double>() / 57.3;
+  if (
+    !std::isfinite(yaw_center_tau_) || yaw_center_tau_ < 0.0 ||
+    !std::isfinite(yaw_center_max_rate_) || yaw_center_max_rate_ < 0.0) {
+    throw std::invalid_argument("Invalid yaw_center_tau or yaw_center_max_rate configuration");
+  }
   ballistic_resistance_ = yaml["ballistic_resistance"].IsDefined()
                             ? yaml["ballistic_resistance"].as<double>()
                             : 0.092;
@@ -1760,6 +1771,15 @@ Plan Planner::plan(Target target, double bullet_speed)
     bullet_speed, min_dist, xyz.z(), ballistic_resistance_, ballistic_gravity_);
   target.predict_state_only(bullet_traj.fly_time);
 
+  // yaw 追整车中心时，用中心横向速度估计 yaw 角速度，补偿低通带来的相位滞后。
+  double yaw_center_rate = 0.0;
+  if (yaw_to_center_) {
+    const auto x = target.ekf_x();
+    const double r2 = x[0] * x[0] + x[2] * x[2];
+    if (r2 > 1e-6)
+      yaw_center_rate = (x[0] * x[3] - x[2] * x[1]) / r2;
+  }
+
   // 2. Get trajectory
   double yaw0;
   Trajectory traj;
@@ -1861,6 +1881,13 @@ Plan Planner::plan(Target target, double bullet_speed)
   }
   plan.yaw_vel = yaw_solver_->work->x(1, HALF_HORIZON);
   plan.yaw_acc = yaw_solver_->work->u(0, HALF_HORIZON);
+
+  // 中心由 EKF 按帧更新，直接透传给高频指令线程会放大帧间跳变。
+  if (yaw_to_center_ && (yaw_center_tau_ > 0.0 || yaw_center_max_rate_ > 0.0)) {
+    plan.yaw = yaw_center_filter_.apply(
+      plan.yaw, std::chrono::steady_clock::now(), yaw_center_tau_, yaw_center_max_rate_,
+      yaw_center_rate);
+  }
 
   plan.pitch = pitch_solver_->work->x(0, HALF_HORIZON);
   plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
@@ -2555,6 +2582,11 @@ Eigen::Matrix<double, 2, 1> Planner::aim(
   debug_xyza = Eigen::Vector4d(xyz.x(), xyz.y(), xyz.z(), yaw);
 
   auto azim = std::atan2(xyz.y(), xyz.x());
+  // yaw_to_center: yaw 对准整车旋转中心，pitch 仍使用装甲板瞄准点。
+  if (yaw_to_center_) {
+    const auto x = target.ekf_x();
+    azim = std::atan2(x[2], x[0]);
+  }
   auto bullet_traj = tools::Trajectory(
     bullet_speed, min_dist, xyz.z(), ballistic_resistance_, ballistic_gravity_);
   if (bullet_traj.unsolvable) throw std::runtime_error("Unsolvable bullet trajectory!");

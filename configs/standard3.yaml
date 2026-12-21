@@ -42,6 +42,12 @@ pitch_offset: 6.5 # degree 2
 comming_angle: 55 # degree
 leaving_angle: 20 # degree
 decision_speed: 7 # rad/s
+# 重装：yaw 追靶车中心，pitch 仍追装甲板
+yaw_to_center: true
+# yaw 中心低通时间常数（s），0 为关闭；中心抖动明显时可先试 0.02~0.05
+yaw_center_tau: 0.03
+# yaw 追中心时 yaw 指令最大变化速度（deg/s），0 表示不限幅
+yaw_center_max_rate: 120
 
 #####-----shooter参数-----#####
 first_tolerance: 3 # 近距离射击容差，degree
