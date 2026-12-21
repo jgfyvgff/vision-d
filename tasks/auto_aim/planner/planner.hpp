@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <list>
 #include <optional>
 #include <string>
@@ -371,6 +372,8 @@ struct Plan
   float tx_yaw = 0.0F;
   float tx_yaw_vel_rad_s = 0.0F;
   float tx_yaw_acc_rad_s2 = 0.0F;
+  // 开环 Yaw->Pitch 抗耦合前馈补偿量（右手系 rad，正值=压低枪口），已叠加至最终 plan.pitch。
+  float tx_yaw_to_pitch_ff_rad = 0.0F;
   bool tx_yaw_valid = false;
   TxExecutionPath tx_execution_path = TxExecutionPath::invalid;
   bool tx_yaw_spike_suppressed = false;
@@ -677,6 +680,8 @@ private:
   bool main_yaw_rho_stateful_initialized_ = false;
   double yaw_offset_;
   double pitch_offset_;
+  // 枪管轴线相对云台坐标原点的竖直偏置（m，向上为正；枪管低于原点填负值），与 Aimer 保持一致。
+  double barrel_z_offset_m_ = 0.0;
   double fire_thresh_;
   // 当帧无提前量目标（Aimer）与云台反馈的对准开火门限（rad；0 表示关闭）。
   double fire_feedback_yaw_tolerance_rad_ = 0.0;
@@ -693,6 +698,17 @@ private:
   bool switch_preview_tx_enabled_ = false;  // 显式启用基于 Planner 预览的 TX MPC。
   // 整段连续 TX MPC：全程使用统一 TX MPC 滚动跟踪预览轨迹，消除分段状态机切入时机抖动与换板突刺。
   bool tx_continuous_mpc_enabled_ = false;
+  // 开环 Yaw->Pitch 抗耦合前馈：利用 (tx_yaw - rx_yaw)(t - delay) 提前反向抵消高速跟板时的 Pitch 耦合甩动。
+  double tx_yaw_to_pitch_ff_gain_ = 0.0;
+  double tx_yaw_to_pitch_ff_delay_ms_ = 15.0;
+  double tx_yaw_to_pitch_ff_max_rad_ = 0.6 * 3.14159265358979323846 / 180.0;
+  struct YawToPitchFfSample
+  {
+    std::chrono::steady_clock::time_point time{};
+    double yaw_err_rad = 0.0;
+  };
+  std::deque<YawToPitchFfSample> tx_yaw_to_pitch_ff_history_;
+  std::uint64_t tx_yaw_to_pitch_ff_generation_ = 0;
   // 二次空气阻力系数 k（1/m）与重力加速度（m/s²）。
   double ballistic_resistance_ = 0.092;
   double ballistic_gravity_ = 9.7833;

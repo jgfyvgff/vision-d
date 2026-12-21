@@ -118,7 +118,7 @@ standard_radius_variance: 0.0004 # m²，对应 2 cm 软先验
 standard_radius_delta_variance: 0.000001 # m²，两组半径差约束方差
 standard_height_delta_variance: 0.0025 # m²（±5 cm），防重建时高低板高度差跳变
 standard_geometry_constraint: false
-standard_radius_delta_constraint: true
+standard_radius_delta_constraint: false # 长短轴独立估计，允许 r1/r2 反向跳变
 # 同车双板首次建轨用两个装甲板共同选择 IPPE 分支；门限单位为原图像素。
 standard_joint_bootstrap_enabled: true
 standard_joint_bootstrap_corner_rms_max_px: 50.0
@@ -167,7 +167,8 @@ tracker_max_prediction_gap: 0.15 # s，需高于 0.1 s 告警阈值；间隔超�
 
 #####-----aimer参数-----#####
 yaw_offset: 0 # degree
-pitch_offset: 0.5 # degree
+pitch_offset: 0.5 # degree；不随距离变化的固定角度偏置（如枪管微倾/上旋/IMU零偏）
+barrel_z_offset_m: 0.0 # m；枪管相对云台原点的竖直高度偏置（向上为正，枪管更低填负值，如 -0.05），自动按距离补偿 Pitch 视差
 comming_angle: 78 # degree；78+15=93° > 90°，消除四板高速选板死区（调参时需保持 comming_angle + leaving_angle > 90°）
 leaving_angle: 15 # degree；小陀螺迎面板模式离去角上限，超过即提前切下一块迎面板
 left_yaw_offset: -1
@@ -202,6 +203,11 @@ planner_tx_yaw_velocity_ff_scale: 1.0 # Yaw 速度前馈缩放
 planner_tx_pitch_velocity_ff_scale: 1.0 # Pitch 速度前馈缩放
 planner_tx_yaw_acceleration_ff_scale: 0.2 # Yaw 加速度前馈缩放；当前实机观察值
 planner_tx_pitch_acceleration_ff_scale: 0.2 # Pitch 加速度前馈缩放；当前实机观察值
+# 开环 Yaw->Pitch 抗耦合前馈：利用 (tx_yaw - rx_yaw)(t - delay) 提前反向压制高速小陀螺时 Yaw 甩动带起的 Pitch 抖动。
+# 0.0 为关闭；实测建议先开 0.08 录 10s 观察 rx_pitch 峰峰值，按实机收敛到 ~0.12-0.14。
+planner_tx_yaw_to_pitch_ff_gain: 0.0
+planner_tx_yaw_to_pitch_ff_delay_ms: 15.0 # ms；对齐 Yaw->Pitch 耦合峰(~50ms) 与 Pitch 响应(~35ms) 之差
+planner_tx_yaw_to_pitch_ff_max_deg: 0.6 # deg；硬限幅，避免大角度切目标时过补
 planner_switch_preview_window_steps: 6 # 预测步长为 10 ms；6 步即 60 ms 换板平滑窗口，兼顾 12 rad/s 超高速周期
 planner_tx_max_yaw_acc_rad_s2: 150 # 实际发送角的加速度上限（实机阶跃实测能力约 200 rad/s²）
 planner_max_iter: 60 # TinyMPC 每帧最大迭代次数

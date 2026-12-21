@@ -24,6 +24,12 @@ Aimer::Aimer(const std::string & config_path)
   auto yaml = YAML::LoadFile(config_path);
   yaw_offset_ = yaml["yaw_offset"].as<double>() * kDegToRad;        // degree to rad
   pitch_offset_ = yaml["pitch_offset"].as<double>() * kDegToRad;    // degree to rad
+  barrel_z_offset_m_ = yaml["barrel_z_offset_m"].IsDefined()
+                         ? yaml["barrel_z_offset_m"].as<double>()
+                         : 0.0;
+  if (!std::isfinite(barrel_z_offset_m_) || std::abs(barrel_z_offset_m_) > 0.5) {
+    throw std::invalid_argument("Invalid barrel_z_offset_m configuration (must be within [-0.5, 0.5] m)");
+  }
   comming_angle_ = yaml["comming_angle"].as<double>() * kDegToRad;  // degree to rad
   leaving_angle_ = yaml["leaving_angle"].as<double>() * kDegToRad;  // degree to rad
   decision_speed_ = yaml["decision_speed"].as<double>();
@@ -126,7 +132,7 @@ io::Command Aimer::aim_impl(
   Eigen::Vector3d xyz0 = aim_point0.xyza.head(3);//head(3)取前三个元素
   auto d0 = std::sqrt(xyz0[0] * xyz0[0] + xyz0[1] * xyz0[1]);//计算距离
   tools::Trajectory trajectory0(
-    bullet_speed, d0, xyz0[2], ballistic_resistance_, ballistic_gravity_);
+    bullet_speed, d0, xyz0[2] - barrel_z_offset_m_, ballistic_resistance_, ballistic_gravity_);
   if (trajectory0.unsolvable) {
     tools::logger()->debug(
       "[Aimer] Unsolvable trajectory0: {:.2f} {:.2f} {:.2f}", bullet_speed, d0, xyz0[2]);
@@ -202,7 +208,7 @@ io::Command Aimer::aim_impl(
     Eigen::Vector3d xyz = aim_point.xyza.head(3);
     double d = std::sqrt(xyz.x() * xyz.x() + xyz.y() * xyz.y());
     current_traj = tools::Trajectory(
-      bullet_speed, d, xyz.z(), ballistic_resistance_, ballistic_gravity_);
+      bullet_speed, d, xyz.z() - barrel_z_offset_m_, ballistic_resistance_, ballistic_gravity_);
 
     // 检查弹道是否可解
     if (current_traj.unsolvable) {

@@ -80,6 +80,9 @@ private:
   double yaw_offset_;
   std::optional<double> left_yaw_offset_, right_yaw_offset_;
   double pitch_offset_;
+  // 枪管轴线相对云台坐标原点的竖直偏置（m，向上为正；枪管低于原点填负值）。
+  // 在弹道解算中以 z_target - barrel_z_offset_m 自动实现随距离变化的 Pitch 视差补偿。
+  double barrel_z_offset_m_ = 0.0;
   double comming_angle_;
   double leaving_angle_;
   // 二次空气阻力系数 k（1/m）与重力加速度（m/s²），与弹道反解使用同一配置。

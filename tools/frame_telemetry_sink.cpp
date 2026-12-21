@@ -32,7 +32,8 @@ bool should_negate_for_udp_pitch_up(const std::string & key)
            key == "cmd_pitch_acc_deg_s2" ||
            key == "cmd_pitch_acc_unscaled_deg_s2" ||
            key == "planner_pitch_vel_rad_s" ||
-           key == "planner_pitch_acc_rad_s2";
+           key == "planner_pitch_acc_rad_s2" ||
+           key == "planner_tx_yaw_to_pitch_ff_deg";
 }
 }  // namespace
 

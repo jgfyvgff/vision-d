@@ -411,6 +411,8 @@ nlohmann::json build_frame_telemetry(FrameTelemetryInput & input)
     data["planner_feedback_pitch_error_deg"] = plan.feedback_alignment_valid
       ? nlohmann::json(plan.feedback_pitch_error_rad * RAD_TO_DEG)
       : nlohmann::json(nullptr);
+    data["planner_tx_yaw_to_pitch_ff_deg"] =
+      plan.tx_yaw_to_pitch_ff_rad * RAD_TO_DEG;
     data["planner_fire_alignment_error_deg"] = plan.feedback_alignment_valid
       ? nlohmann::json(plan.fire_alignment_error_rad * RAD_TO_DEG)
       : nlohmann::json(nullptr);

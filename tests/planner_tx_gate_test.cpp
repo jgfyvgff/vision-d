@@ -879,6 +879,179 @@ void test_aimer_asymmetric_window_no_tilt_deadzone()
             "full 360 deg spin must perform exactly 4 clean armor switches without ping-pong");
     }
 }
+
+void test_barrel_z_offset_distance_adaptive_pitch()
+{
+    auto write_cfg = [](const std::string & path, double barrel_z_offset_m) {
+        std::ofstream out(path);
+        out << "yaw_offset: 0.0\n"
+            << "pitch_offset: 0.0\n"
+            << "barrel_z_offset_m: " << barrel_z_offset_m << "\n"
+            << "comming_angle: 45\n"
+            << "leaving_angle: 49\n"
+            << "decision_speed: 2.5\n"
+            << "fire_thresh: 0.003\n"
+            << "planner_tx_follow_rate_deg_s: 35\n"
+            << "planner_switch_preview_tx_enabled: true\n"
+            << "max_yaw_acc: 150\n"
+            << "Q_yaw: [2e8, 0]\n"
+            << "R_yaw: [1]\n"
+            << "max_pitch_acc: 100\n"
+            << "Q_pitch: [9e6, 0]\n"
+            << "R_pitch: [1]\n";
+    };
+    const std::string cfg_zero = "/tmp/test_barrel_z_zero.yaml";
+    const std::string cfg_low = "/tmp/test_barrel_z_low.yaml";
+    write_cfg(cfg_zero, 0.0);
+    write_cfg(cfg_low, -0.05);
+
+    auto_aim::Aimer aimer_zero(cfg_zero);
+    auto_aim::Aimer aimer_low(cfg_low);
+    auto_aim::Planner planner_zero(cfg_zero, {}, auto_aim::PlannerMode::tx_pitch_only);
+    auto_aim::Planner planner_low(cfg_low, {}, auto_aim::PlannerMode::tx_pitch_only);
+
+    const auto now = std::chrono::steady_clock::now();
+    auto eval_pitch_up_deg = [&](double center_x, auto_aim::Aimer & aimer, auto_aim::Planner & planner) {
+        Eigen::VectorXd state(13);
+        state << center_x, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.22, 0.0, 0.0, 0.0, 0.0;
+        auto target = auto_aim::Target::from_prediction_state(
+            state, auto_aim::ArmorName::four, 4, now);
+        const auto cmd = aimer.aim({target}, now, 23.5, false);
+        require(cmd.control, "Aimer must control static target");
+        const auto plan = planner.plan(
+            target, 23.5, auto_aim::PlannerState{0.0, 0.0, 0.0, 0.0}, 0, &aimer);
+        require(plan.control, "Planner must control static target");
+        // 右手系 pitch 向上为负，取负后为抬头正角。
+        const double aimer_up_deg = -degrees(cmd.pitch);
+        const double planner_up_deg = -degrees(plan.target_pitch);
+        require(std::abs(aimer_up_deg - planner_up_deg) < 0.02,
+            "Aimer and Planner must apply identical barrel_z_offset_m pitch compensation");
+        return aimer_up_deg;
+    };
+
+    // 装甲板在 center_x - 0.22 m 处：center_x=2.22 -> d=2.0m；center_x=6.22 -> d=6.0m。
+    const double shift_near =
+        eval_pitch_up_deg(2.22, aimer_low, planner_low) -
+        eval_pitch_up_deg(2.22, aimer_zero, planner_zero);
+    const double shift_far =
+        eval_pitch_up_deg(6.22, aimer_low, planner_low) -
+        eval_pitch_up_deg(6.22, aimer_zero, planner_zero);
+
+    // 默认二次阻力 k=0.092 下等效水平积分距离 D_eff = expm1(k*d)/k：
+    // 2 m 处 D_eff≈2.20 m -> 抬枪增量 ≈ +1.30°；6 m 处 D_eff≈8.00 m -> 抬枪增量 ≈ +0.36°。
+    require(shift_near > 1.25 && shift_near < 1.38,
+        "2 m barrel_z_offset_m=-0.05 must add ~+1.30 deg upward pitch under default drag");
+    require(shift_far > 0.32 && shift_far < 0.42,
+        "6 m barrel_z_offset_m=-0.05 must add ~+0.36 deg upward pitch under default drag");
+    require(shift_near > shift_far * 3.0,
+        "barrel_z_offset_m pitch shift must scale inversely with distance");
+}
+
+void test_tx_yaw_to_pitch_open_loop_feedforward()
+{
+    const std::string cfg_path = "/tmp/test_yaw_to_pitch_ff.yaml";
+    {
+        std::ofstream out(cfg_path);
+        out << "yaw_offset: 0.0\n"
+            << "pitch_offset: 0.0\n"
+            << "comming_angle: 45\n"
+            << "leaving_angle: 49\n"
+            << "decision_speed: 2.5\n"
+            << "fire_thresh: 0.003\n"
+            << "planner_fire_feedback_armor_width_ratio: 0.75\n"
+            << "planner_tx_follow_rate_deg_s: 35\n"
+            << "planner_switch_preview_tx_enabled: true\n"
+            << "planner_tx_continuous_mpc: true\n"
+            << "planner_tx_yaw_to_pitch_ff_gain: 0.14\n"
+            << "planner_tx_yaw_to_pitch_ff_delay_ms: 15.0\n"
+            << "planner_tx_yaw_to_pitch_ff_max_deg: 0.6\n"
+            << "max_yaw_acc: 150\n"
+            << "Q_yaw: [2e8, 0]\n"
+            << "R_yaw: [1]\n"
+            << "max_pitch_acc: 100\n"
+            << "Q_pitch: [9e6, 0]\n"
+            << "R_pitch: [1]\n";
+    }
+    auto_aim::Planner planner(cfg_path, {}, auto_aim::PlannerMode::tx_pitch_only);
+
+    auto run_step = [&](int elapsed_ms, double cmd_yaw_deg, double fb_yaw_deg, double pitch_deg) {
+        auto_aim::Plan plan{};
+        plan.control = true;
+        plan.fire = true;
+        plan.diagnostic_valid = true;
+        plan.pitch = static_cast<float>(pitch_deg * kRadPerDegree);
+        plan.command_target_pitch = plan.pitch;
+        plan.command_target_yaw = static_cast<float>(cmd_yaw_deg * kRadPerDegree);
+        plan.command_target_yaw_vel = 0.0F;
+        plan.command_target_yaw_reference_valid = true;
+        plan.pitch_solver_status = 0;
+        plan.planner_target_armor_id = 0;
+        plan.feedback_alignment_valid = true;
+        plan.feedback_yaw_error_rad = 0.0;
+        plan.feedback_pitch_error_rad = 0.0;
+        plan.fire_feedback_armor_half_width_rad = 1.2 * kRadPerDegree;
+        plan.fire_feedback_armor_half_height_rad = 1.0 * kRadPerDegree;
+        const auto now = std::chrono::steady_clock::time_point{} +
+            std::chrono::milliseconds(elapsed_ms);
+        const auto_aim::PlannerState fb{fb_yaw_deg * kRadPerDegree, 0.0, pitch_deg * kRadPerDegree, 0.0};
+        planner.prepare_control_yaw(plan, 1, 0, fb, now, nullptr, now);
+        return plan;
+    };
+
+    // 前 2 帧未满 15ms 延迟历史窗口：前馈必须平滑保持 0（无首帧突跳）。
+    const auto p0 = run_step(0, 23.0, 20.0, -2.0);
+    const auto p8 = run_step(8, 23.0, 20.0, -2.0);
+    require(std::abs(degrees(p0.tx_yaw_to_pitch_ff_rad)) < 1e-6 &&
+            std::abs(degrees(p8.tx_yaw_to_pitch_ff_rad)) < 1e-6,
+        "Yaw->Pitch feedforward must wait until delay history is populated");
+
+    // 先让 TX MPC 从初值 20° 收敛到 23°（保持 fb=20°），再持续 2 帧以上让 15ms 延迟窗填满 +3.0° 差值。
+    int t_ms = 16;
+    auto_aim::Plan p_pos{};
+    for (int k = 0; k < 12; ++k, t_ms += 8) {
+        p_pos = run_step(t_ms, 23.0, 20.0, -2.0);
+    }
+    const double ff_pos = degrees(p_pos.tx_yaw_to_pitch_ff_rad);
+    require(std::abs(degrees(p_pos.tx_yaw) - 23.0) < 0.1,
+        "TX MPC must settle at 23.0 deg before checking steady Yaw->Pitch feedforward");
+    require(ff_pos > 0.38 && ff_pos < 0.46,
+        "positive tx_yaw - rx_yaw (+3 deg) must produce ~+0.42 deg right-handed downward pitch counter-steer");
+    require(std::abs(degrees(p_pos.pitch) - (-2.0 + ff_pos)) < 1e-4,
+        "feedforward must be added directly onto final plan.pitch");
+    require(p_pos.fire,
+        "open-loop Yaw->Pitch feedforward must not falsely break plan.fire");
+
+    // 大误差 +10°（tx=23°, fb=13°）必须触发 ±0.6° 硬限幅。
+    auto_aim::Plan p_clamp{};
+    for (int k = 0; k < 6; ++k, t_ms += 8) {
+        p_clamp = run_step(t_ms, 23.0, 13.0, -2.0);
+    }
+    require(std::abs(degrees(p_clamp.tx_yaw_to_pitch_ff_rad) - 0.6) < 0.02,
+        "large Yaw error must clamp Yaw->Pitch feedforward at +0.6 deg");
+
+    // 反向误差 -3°（tx=23°, fb=26°）应产生负右手系前馈（抬高枪口抵消下压）。
+    auto_aim::Plan p_neg{};
+    for (int k = 0; k < 6; ++k, t_ms += 8) {
+        p_neg = run_step(t_ms, 23.0, 26.0, -2.0);
+    }
+    const double ff_neg = degrees(p_neg.tx_yaw_to_pitch_ff_rad);
+    require(ff_neg < -0.38 && ff_neg > -0.46,
+        "negative tx_yaw - rx_yaw (-3 deg) must produce ~-0.42 deg upward pitch counter-steer");
+
+    // 静止零误差归零（tx=23°, fb=23°）。
+    auto_aim::Plan p_zero{};
+    for (int k = 0; k < 6; ++k, t_ms += 8) {
+        p_zero = run_step(t_ms, 23.0, 23.0, -2.0);
+    }
+    require(std::abs(degrees(p_zero.tx_yaw_to_pitch_ff_rad)) < 0.02,
+        "zero Yaw error must produce zero Pitch feedforward");
+
+    // reset_tx_yaw 清空历史后重新进入启动保护期。
+    planner.reset_tx_yaw();
+    const auto p_reset = run_step(t_ms, 23.0, 20.0, -2.0);
+    require(std::abs(degrees(p_reset.tx_yaw_to_pitch_ff_rad)) < 1e-6,
+        "reset_tx_yaw must clear Yaw->Pitch feedforward history");
+}
 }  // namespace
 
 int main()
@@ -895,5 +1068,7 @@ int main()
     test_preview_switch_fire_unlock_and_stop_lead();
     test_continuous_mpc_no_switch_spike();
     test_aimer_asymmetric_window_no_tilt_deadzone();
+    test_barrel_z_offset_distance_adaptive_pitch();
+    test_tx_yaw_to_pitch_open_loop_feedforward();
     return 0;
 }

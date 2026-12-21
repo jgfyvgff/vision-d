@@ -573,6 +573,12 @@ Planner::Planner(
   tx_replay_options_ = replay_options;
   yaw_offset_ = tools::read<double>(yaml, "yaw_offset") / 57.3;
   pitch_offset_ = tools::read<double>(yaml, "pitch_offset") / 57.3;
+  barrel_z_offset_m_ = yaml["barrel_z_offset_m"].IsDefined()
+                         ? yaml["barrel_z_offset_m"].as<double>()
+                         : 0.0;
+  if (!std::isfinite(barrel_z_offset_m_) || std::abs(barrel_z_offset_m_) > 0.5) {
+    throw std::invalid_argument("barrel_z_offset_m must be within [-0.5, 0.5] m");
+  }
   fire_thresh_ = tools::read<double>(yaml, "fire_thresh");
   auto read_optional_tolerance_rad = [&](const char * key) {
     const double deg = yaml[key].IsDefined() ? yaml[key].as<double>() : 0.0;
@@ -630,6 +636,25 @@ Planner::Planner(
     throw std::invalid_argument(
       "planner_tx_continuous_mpc requires planner_switch_preview_tx_enabled: true");
   }
+  tx_yaw_to_pitch_ff_gain_ = yaml["planner_tx_yaw_to_pitch_ff_gain"].IsDefined()
+    ? yaml["planner_tx_yaw_to_pitch_ff_gain"].as<double>() : 0.0;
+  tx_yaw_to_pitch_ff_delay_ms_ = yaml["planner_tx_yaw_to_pitch_ff_delay_ms"].IsDefined()
+    ? yaml["planner_tx_yaw_to_pitch_ff_delay_ms"].as<double>() : 15.0;
+  const double tx_yaw_to_pitch_ff_max_deg =
+    yaml["planner_tx_yaw_to_pitch_ff_max_deg"].IsDefined()
+      ? yaml["planner_tx_yaw_to_pitch_ff_max_deg"].as<double>() : 0.6;
+  if (!std::isfinite(tx_yaw_to_pitch_ff_gain_) ||
+      std::abs(tx_yaw_to_pitch_ff_gain_) > 0.5 ||
+      !std::isfinite(tx_yaw_to_pitch_ff_delay_ms_) ||
+      tx_yaw_to_pitch_ff_delay_ms_ < 0.0 ||
+      tx_yaw_to_pitch_ff_delay_ms_ > 100.0 ||
+      !std::isfinite(tx_yaw_to_pitch_ff_max_deg) ||
+      tx_yaw_to_pitch_ff_max_deg < 0.0 ||
+      tx_yaw_to_pitch_ff_max_deg > 3.0) {
+    throw std::invalid_argument("invalid planner_tx_yaw_to_pitch_ff configuration");
+  }
+  tx_yaw_to_pitch_ff_max_rad_ =
+    tx_yaw_to_pitch_ff_max_deg * 3.14159265358979323846 / 180.0;
   if (tx_continuous_mpc_enabled_) {
     // 整段连续 MPC 启用精确二阶 B 矩阵、首步真实 dt 与跨板 u_ref 归零，消除换板突刺。
     tx_replay_options_.corrected_tx_position_model = true;
@@ -824,6 +849,8 @@ void Planner::set_main_yaw_rho_sweep_for_replay(
 void Planner::reset_tx_yaw()
 {
     tx_yaw_line_ = {};
+    tx_yaw_to_pitch_ff_history_.clear();
+    tx_yaw_to_pitch_ff_generation_ = 0;
 }
 
 void Planner::prepare_tx_yaw(
@@ -2046,6 +2073,77 @@ void Planner::prepare_control_yaw(
         plan.planner_target_armor_id == armor_id &&
         (normal_tracking_fire_ready || preview_switch_fire_allowed ||
          continuous_mpc_fire_allowed);
+
+    // 开环 Yaw->Pitch 抗耦合前馈放在开火门控之后叠加：
+    // 1. 不污染 plan.feedback_pitch_error_rad 与 command_target_pitch - pitch 门控；
+    // 2. 纯开环吃 Yaw 追踪差 (tx_yaw - feedback.yaw)，不会引入 Pitch 闭环自激；
+    // 3. 右手系 pitch 向下为正：正增益下 tx_yaw > feedback.yaw 时增大 plan.pitch（压低枪口）抵消上甩。
+    plan.tx_yaw_to_pitch_ff_rad = 0.0F;
+    if (!plan.control || !plan.tx_yaw_valid ||
+        !std::isfinite(plan.tx_yaw) || !std::isfinite(feedback.yaw) ||
+        !std::isfinite(plan.pitch)) {
+        tx_yaw_to_pitch_ff_history_.clear();
+        tx_yaw_to_pitch_ff_generation_ = 0;
+        return;
+    }
+    if (tx_yaw_to_pitch_ff_gain_ == 0.0 || tx_yaw_to_pitch_ff_max_rad_ <= 0.0) {
+        return;
+    }
+    if (target_generation != tx_yaw_to_pitch_ff_generation_ ||
+        (!tx_yaw_to_pitch_ff_history_.empty() &&
+         now < tx_yaw_to_pitch_ff_history_.back().time)) {
+        tx_yaw_to_pitch_ff_history_.clear();
+        tx_yaw_to_pitch_ff_generation_ = target_generation;
+    }
+    const double yaw_err_rad =
+        tools::limit_rad(static_cast<double>(plan.tx_yaw) - feedback.yaw);
+    if (!tx_yaw_to_pitch_ff_history_.empty() &&
+        now == tx_yaw_to_pitch_ff_history_.back().time) {
+        tx_yaw_to_pitch_ff_history_.back().yaw_err_rad = yaw_err_rad;
+    } else {
+        tx_yaw_to_pitch_ff_history_.push_back(YawToPitchFfSample{now, yaw_err_rad});
+    }
+    const auto delay_us = std::chrono::microseconds(
+        static_cast<std::int64_t>(std::llround(tx_yaw_to_pitch_ff_delay_ms_ * 1000.0)));
+    const auto keep_after = now - std::chrono::milliseconds(200);
+    while (tx_yaw_to_pitch_ff_history_.size() > 2 &&
+           tx_yaw_to_pitch_ff_history_[1].time < keep_after) {
+        tx_yaw_to_pitch_ff_history_.pop_front();
+    }
+
+    double delayed_yaw_err_rad = 0.0;
+    if (delay_us.count() <= 0) {
+        delayed_yaw_err_rad = yaw_err_rad;
+    } else {
+        const auto query_time = now - delay_us;
+        if (tx_yaw_to_pitch_ff_history_.front().time <= query_time) {
+            for (std::size_t i = 1; i < tx_yaw_to_pitch_ff_history_.size(); ++i) {
+                const auto & prev = tx_yaw_to_pitch_ff_history_[i - 1];
+                const auto & curr = tx_yaw_to_pitch_ff_history_[i];
+                if (curr.time >= query_time) {
+                    const double span_s =
+                        std::chrono::duration<double>(curr.time - prev.time).count();
+                    if (span_s > 1e-9) {
+                        const double alpha = std::clamp(
+                            std::chrono::duration<double>(query_time - prev.time).count() / span_s,
+                            0.0, 1.0);
+                        delayed_yaw_err_rad =
+                            prev.yaw_err_rad + alpha * (curr.yaw_err_rad - prev.yaw_err_rad);
+                    } else {
+                        delayed_yaw_err_rad = curr.yaw_err_rad;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    const double ff_rad = std::clamp(
+        tx_yaw_to_pitch_ff_gain_ * delayed_yaw_err_rad,
+        -tx_yaw_to_pitch_ff_max_rad_,
+        tx_yaw_to_pitch_ff_max_rad_);
+    plan.tx_yaw_to_pitch_ff_rad = static_cast<float>(ff_rad);
+    plan.pitch += plan.tx_yaw_to_pitch_ff_rad;
 }
 
 Plan Planner::plan(Target target, double bullet_speed)
@@ -2078,7 +2176,7 @@ Plan Planner::plan(Target target, double bullet_speed)
     }
   }
   auto bullet_traj = tools::Trajectory(
-    bullet_speed, min_dist, xyz.z(), ballistic_resistance_, ballistic_gravity_);
+    bullet_speed, min_dist, xyz.z() - barrel_z_offset_m_, ballistic_resistance_, ballistic_gravity_);
   target.predict_state_only(bullet_traj.fly_time);
 
   // 2. Get trajectory
@@ -2252,7 +2350,7 @@ Plan Planner::plan_centered_diagnostic(
     const auto & xyz = armors[armor_id];
     const double distance = xyz.head<2>().norm();
     const tools::Trajectory flight(
-      bullet_speed, distance, xyz.z(), ballistic_resistance_, ballistic_gravity_);
+      bullet_speed, distance, xyz.z() - barrel_z_offset_m_, ballistic_resistance_, ballistic_gravity_);
     if (flight.unsolvable || !std::isfinite(flight.fly_time)) return {false};
     target.predict_state_only(flight.fly_time);
 
@@ -2405,7 +2503,7 @@ Plan Planner::plan(
     }
   }
   const auto flight = tools::Trajectory(
-    bullet_speed, min_dist, nearest_xyz.z(), ballistic_resistance_, ballistic_gravity_);
+    bullet_speed, min_dist, nearest_xyz.z() - barrel_z_offset_m_, ballistic_resistance_, ballistic_gravity_);
   if (flight.unsolvable || !std::isfinite(flight.fly_time)) return {false};
   target.predict_state_only(flight.fly_time);
   fire_target.predict_state_only(flight.fly_time);
@@ -2886,7 +2984,7 @@ Eigen::Matrix<double, 2, 1> Planner::aim(
 
   auto azim = std::atan2(xyz.y(), xyz.x());
   auto bullet_traj = tools::Trajectory(
-    bullet_speed, min_dist, xyz.z(), ballistic_resistance_, ballistic_gravity_);
+    bullet_speed, min_dist, xyz.z() - barrel_z_offset_m_, ballistic_resistance_, ballistic_gravity_);
   if (bullet_traj.unsolvable) throw std::runtime_error("Unsolvable bullet trajectory!");
 
   return {tools::limit_rad(azim + yaw_offset_), -bullet_traj.pitch - pitch_offset_};
