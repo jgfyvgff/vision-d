@@ -720,6 +720,165 @@ void test_preview_switch_fire_unlock_and_stop_lead()
             "disabled preview fire unlock must block fire during tx_timeline_phase 1");
     }
 }
+
+void test_continuous_mpc_no_switch_spike()
+{
+    auto yaml = tools::load("configs/sim_daedalus.yaml");
+    yaml["planner_switch_preview_tx_enabled"] = true;
+    yaml["planner_tx_continuous_mpc"] = true;
+    yaml["planner_tx_max_yaw_acc_rad_s2"] = 150.0;
+    yaml["planner_tx_mpc_rho"] = 3.0;
+    yaml["Q_yaw"] = std::vector<double>{2e8, 0.0};
+    yaml["R_yaw"] = std::vector<double>{1.0};
+    yaml["planner_switch_preview_window_steps"] = 6;
+    yaml["planner_fire_feedback_armor_width_ratio"] = 0.75;
+    yaml["planner_fire_allow_preview_switch"] = true;
+    yaml["planner_fire_stop_lead_ms"] = 20.0;
+    const std::string cfg_path = "/tmp/vision_d_continuous_mpc_test.yaml";
+    {
+        std::ofstream out(cfg_path);
+        out << yaml;
+    }
+    auto_aim::Planner planner(cfg_path, {}, auto_aim::PlannerMode::tx_pitch_only);
+
+    // 构造 12 rad/s 等效锯齿预览（旧板 -35 deg/s，换板 +4.4 deg 阶跃）。
+    auto make_sawtooth_preview = [](double base_old_deg, int switch_step, int next_id) {
+        auto_aim::SwitchPreview p{};
+        p.valid = true;
+        p.switch_step = switch_step;
+        p.switch_id = next_id;
+        for (int i = 0; i < auto_aim::HORIZON; ++i) {
+            const bool on_new = (switch_step >= 1 && i >= switch_step);
+            p.armor_id[static_cast<std::size_t>(i)] = on_new ? next_id : 0;
+            const double yaw_deg = (on_new ? (base_old_deg + 4.4) : base_old_deg) - 0.35 * i;
+            p.yaw_rad[static_cast<std::size_t>(i)] = yaw_deg * kRadPerDegree;
+            p.yaw_vel_rad_s[static_cast<std::size_t>(i)] = -35.0 * kRadPerDegree;
+        }
+        return p;
+    };
+
+    auto eval = [&](int elapsed_ms, double raw_deg, int armor_id, int pID,
+                    int psw_step, const auto_aim::SwitchPreview * preview) {
+        auto_aim::Plan plan{};
+        plan.control = true;
+        plan.fire = true;
+        plan.diagnostic_valid = true;
+        plan.command_target_yaw = static_cast<float>(raw_deg * kRadPerDegree);
+        plan.command_target_yaw_vel = static_cast<float>(-35.0 * kRadPerDegree);
+        plan.command_target_yaw_reference_valid = true;
+        plan.command_target_pitch = 0.0F;
+        plan.command_target_pitch_vel = 0.0F;
+        plan.command_target_pitch_acc = 0.0F;
+        plan.pitch = 0.0F;
+        plan.pitch_vel = 0.0F;
+        plan.pitch_acc = 0.0F;
+        plan.pitch_solver_status = 0;
+        plan.planner_target_armor_id = pID;
+        plan.preview_switch_step = psw_step;
+        plan.feedback_alignment_valid = true;
+        plan.feedback_yaw_error_rad = 0.1 * kRadPerDegree;
+        plan.feedback_pitch_error_rad = 0.05 * kRadPerDegree;
+        plan.fire_feedback_armor_half_width_rad = std::atan2(0.0675, 3.5);
+        plan.fire_feedback_armor_half_height_rad = std::atan2(0.0625, 3.5);
+        const auto now = std::chrono::steady_clock::time_point{} +
+            std::chrono::milliseconds(elapsed_ms);
+        const auto_aim::PlannerState fb{raw_deg * kRadPerDegree, -35.0 * kRadPerDegree, 0.0, 0.0};
+        planner.prepare_control_yaw(plan, 1, armor_id, fb, now, preview, now);
+        return plan;
+    };
+
+    // 0. 首帧初始化后，单帧未确认的假换板（next_id=2 仅出现 1 帧）不得引起大幅加速毛刺。
+    const auto steady0 = make_sawtooth_preview(4.50, -1, -1);
+    const auto steady1 = make_sawtooth_preview(4.255, -1, -1);
+    eval(0, 3.80, 0, 0, -1, &steady0);
+    const auto track1 = eval(7, 3.555, 0, 0, -1, &steady1);
+    require(track1.tx_execution_path == auto_aim::TxExecutionPath::mpc_converged,
+        "continuous MPC must run TX MPC even in steady tracking");
+    const auto glitch_preview = make_sawtooth_preview(4.01, 3, 2);
+    const auto glitch = eval(14, 3.31, 0, 0, 3, &glitch_preview);
+    require(std::abs(glitch.tx_mpc_acceleration_rad_s2) < 30.0,
+        "single-frame unconfirmed switch preview must not trigger acceleration spike");
+
+    // 1. 连续确认未来换板（next_id=1，从远步数 8 步开始连续滚动接近），
+    //    并在 psw=3 处人为制造一次 14 ms 丢帧 + 离散步长卡在 3->3（原会触发 +150 -> -100 反向突刺）。
+    const auto p8 = make_sawtooth_preview(3.8, 8, 1);
+    const auto p7 = make_sawtooth_preview(3.55, 7, 1);
+    const auto p6 = make_sawtooth_preview(3.30, 6, 1);
+    const auto p5 = make_sawtooth_preview(3.05, 5, 1);
+    const auto p4 = make_sawtooth_preview(2.80, 4, 1);
+    const auto p3a = make_sawtooth_preview(2.55, 3, 1);
+    const auto p3_drop = make_sawtooth_preview(2.06, 3, 1);  // 丢帧 14ms 后离散 psw 仍卡 3！
+    const auto p2 = make_sawtooth_preview(1.81, 2, 1);
+
+    eval(21, 3.10, 0, 0, 8, &p8);
+    eval(28, 2.85, 0, 0, 7, &p7);
+    const auto at6 = eval(35, 2.60, 0, 0, 6, &p6);
+    require(at6.tx_timeline_phase == 1 && at6.fire,
+        "continuous MPC must keep firing at psw=6 with aligned feedback");
+    eval(42, 2.35, 0, 0, 5, &p5);
+    const auto at4 = eval(49, 2.10, 0, 0, 4, &p4);
+    const auto at3a = eval(56, 1.85, 0, 0, 3, &p3a);
+    const auto at3_drop = eval(70, 1.36, 0, 0, 3, &p3_drop);  // +14ms 丢帧
+    const auto at2 = eval(77, 5.51, 0, 1, 2, &p2);
+
+    require(!at4.fire && !at2.fire,
+        "continuous MPC must respect stop_lead=20ms (stop at psw<=4)");
+    require(at3a.tx_mpc_acceleration_rad_s2 > 50.0,
+        "continuous MPC must smoothly accelerate toward confirmed switch");
+    // 关键断言：丢帧卡在 psw=3 时不得反向猛刹（原无单调锚定时会骤降到 -100 rad/s²）。
+    require(at3_drop.tx_mpc_acceleration_rad_s2 > -80.0 &&
+            degrees(at3_drop.tx_yaw) > degrees(at3a.tx_yaw),
+        "monotonic switch-time anchor must prevent drop-frame backward acceleration spike");
+
+    // 2. 整段连续 MPC 板中允许微小未来 TX 追踪误差（如 0.25° <= eff_yaw_tol_rad），
+    //    避免高速板中真实枪管正对装甲板时因擦过 0.172° 触发 ph=2 误停火。
+    const auto steady_mid = make_sawtooth_preview(6.2, -1, -1);
+    const auto mid_slight_lag = eval(84, 5.15, 1, 1, -1, &steady_mid);
+    require(mid_slight_lag.tx_timeline_phase == 2 &&
+            mid_slight_lag.tx_to_raw_error_rad > 0.003 &&
+            mid_slight_lag.tx_to_raw_error_rad <= mid_slight_lag.fire_feedback_yaw_tolerance_rad &&
+            mid_slight_lag.fire,
+        "continuous MPC must not choke mid-plate fire on minor TX lag within adaptive armor gate");
+}
+
+void test_aimer_asymmetric_window_no_tilt_deadzone()
+{
+    const std::string cfg_path = "/tmp/test_aimer_asymmetric_45_49.yaml";
+    {
+        std::ofstream out(cfg_path);
+        out << "yaw_offset: 0.0\n"
+            << "pitch_offset: 0.0\n"
+            << "comming_angle: 45\n"
+            << "leaving_angle: 49\n"
+            << "decision_speed: 2.5\n";
+    }
+    auto_aim::Aimer aimer(cfg_path);
+    const auto now = std::chrono::steady_clock::now();
+
+    // 复现实机 3D 车体倾角（roll≈-2.1°, pitch≈-1.1°）叠加 15° 装甲倾角导致相邻板世界系 yaw 间距
+    // 超过 90°（可达 ~91.2°）：在 comming_angle=45 < leaving_angle=49 时，正反旋转 360° 全程不得断控。
+    for (double omega : {4.9, -4.9}) {
+        int last_id = -1;
+        int switch_count = 0;
+        for (int step = 0; step < 3600; ++step) {
+            const double yaw = static_cast<double>(step) * 0.1 * kRadPerDegree;
+            Eigen::VectorXd state(13);
+            state << 1.55, 0.0, 3.14, 0.0, -0.14, 0.0, yaw, omega, 0.22, 0.0, 0.0, -0.043, -0.016;
+            auto target = auto_aim::Target::from_prediction_state(
+                state, auto_aim::ArmorName::four, 4, now);
+            target.jumped = true;
+            const auto cmd = aimer.aim({target}, now, 22.0, false);
+            require(cmd.control && aimer.debug_aim_point.valid && aimer.debug_aim_point.armor_id >= 0,
+                "tilted spinning target must never hit Aimer +-45 deg deadzone");
+            if (last_id >= 0 && aimer.debug_aim_point.armor_id != last_id) {
+                ++switch_count;
+            }
+            last_id = aimer.debug_aim_point.armor_id;
+        }
+        require(switch_count == 4,
+            "full 360 deg spin must perform exactly 4 clean armor switches without ping-pong");
+    }
+}
 }  // namespace
 
 int main()
@@ -734,5 +893,7 @@ int main()
     test_settling_observed_velocity_eliminates_acceleration_lag();
     test_feedback_and_tx_rx_fire_gate();
     test_preview_switch_fire_unlock_and_stop_lead();
+    test_continuous_mpc_no_switch_spike();
+    test_aimer_asymmetric_window_no_tilt_deadzone();
     return 0;
 }

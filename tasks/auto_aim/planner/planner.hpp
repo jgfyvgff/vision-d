@@ -650,6 +650,10 @@ private:
     double settling_raw_velocity = 0.0;  // settling 期间同板实测速率平滑估计（rad/s）。
     int preview_candidate_id = -1;
     int preview_candidate_count = 0;
+    // 整段连续 MPC：全时域确认未来换板并单调锚定换板绝对时刻，消除离散步长回跳突刺。
+    int confirmed_switch_id = -1;
+    bool confirmed_switch_time_valid = false;
+    std::chrono::steady_clock::time_point confirmed_switch_time{};
     // 确认后冻结端点，避免每帧更新预览使过渡参考重新起跳。
     bool blend_valid = false;
     std::chrono::steady_clock::time_point blend_start_time{};
@@ -687,6 +691,8 @@ private:
   double tx_follow_rate_rad_s_ = 0.0;  // 普通跟踪阶段旧异常恢复逻辑的速率参数；切板 MPC 不使用。
   double tx_mpc_rho_ = 1.0;  // TX MPC 的 ADMM 惩罚参数，须与全局 Planner solver 分开调试。
   bool switch_preview_tx_enabled_ = false;  // 显式启用基于 Planner 预览的 TX MPC。
+  // 整段连续 TX MPC：全程使用统一 TX MPC 滚动跟踪预览轨迹，消除分段状态机切入时机抖动与换板突刺。
+  bool tx_continuous_mpc_enabled_ = false;
   // 二次空气阻力系数 k（1/m）与重力加速度（m/s²）。
   double ballistic_resistance_ = 0.092;
   double ballistic_gravity_ = 9.7833;

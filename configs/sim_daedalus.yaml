@@ -51,15 +51,17 @@ outpost_initial_covariance_diagonal: [1, 1e-6, 1, 1e-6, 1, 1e-6, 0.4, 100, 1e-4,
 base_initial_covariance_diagonal: [1, 64, 1, 64, 1, 64, 0.4, 100, 1e-4, 0, 0, 0.25, 0.25]
 standard_initial_position_variance: 1.0 # m²
 standard_initial_velocity_variance: 64.0 # (m/s)²
+standard_initial_vertical_velocity_variance: 0.25 # (m/s)²；独立收紧垂直初速方差
 standard_initial_center_yaw_variance: 0.4 # rad²
 # 平地仿真目标无大倾角摆动，收紧初始姿态方差与随机游走，防止远端深度误差泄漏到机身俯仰与 Z 轴速度。
-standard_initial_tilt_variance: 0.04 # rad²
+standard_initial_tilt_variance: 0.01 # rad²
+standard_upright_bootstrap_enabled: true # 建轨首帧剥离单板 PnP roll/pitch 噪声
 standard_initial_angular_velocity_variance: 100.0 # (rad/s)²
 standard_radius_variance: 0.0004 # m²
 # 如需在仿真中验证大长短轴 (high_low_elliptic / asymmetric) 的 r1/r2 独立估计，
 # 可将 standard_radius_delta_constraint 设为 false 并放宽 standard_radius_delta_variance。
 standard_radius_delta_variance: 0.000001 # m²
-standard_height_delta_variance: 1.0 # m²
+standard_height_delta_variance: 0.0025 # m²
 standard_geometry_constraint: false
 standard_radius_delta_constraint: true
 standard_joint_bootstrap_enabled: true
@@ -133,24 +135,30 @@ ballistic_resistance: 0.0
 ballistic_gravity: 9.81
 aim_bullet_speed_mps: 25.0
 fire_thresh: 0.003
+planner_fire_feedback_armor_width_ratio: 0.75
+planner_fire_feedback_yaw_tolerance_deg: 0
+planner_fire_feedback_pitch_tolerance_deg: 0
+planner_fire_stop_lead_ms: 0
+planner_fire_allow_preview_switch: true
 planner_tx_follow_rate_deg_s: 35
 planner_tx_pitch_tau_ms: 40.0           # 下发 Pitch 一阶低通（0=关闭），切断小 Pitch 视觉追抖共振
 planner_tx_pitch_max_rate_deg_s: 45.0   # 下发 Pitch 限速（0=关闭）
 planner_switch_preview_tx_enabled: true
+planner_tx_continuous_mpc: true # 整段连续 TX MPC：全程滚动跟踪预览轨迹并单调锚定换板时刻，消除切入时机抖动与换板突刺
 planner_tx_yaw_velocity_ff_scale: 1.0
 planner_tx_pitch_velocity_ff_scale: 1.0
 planner_tx_yaw_acceleration_ff_scale: 0.2
 planner_tx_pitch_acceleration_ff_scale: 0.2
-planner_switch_preview_window_steps: 5
-planner_tx_max_yaw_acc_rad_s2: 100
+planner_switch_preview_window_steps: 6
+planner_tx_max_yaw_acc_rad_s2: 200
 planner_max_iter: 60
-planner_tx_mpc_rho: 1.0
-planner_gimbal_response_delay_ms: 40
+planner_tx_mpc_rho: 3.0
+planner_gimbal_response_delay_ms: 60 # ms；对齐 Bevy 模拟器实测 tx->cur 最小 MAE 滞后（60ms=0.59°，原40ms=1.55°）
 planner_preview_max_advance_deg: 0
 planner_preview_advance_rate_deg_s: 0
-max_yaw_acc: 100
+max_yaw_acc: 200
 planner_switch_settle_tolerance_deg: 0.4
-Q_yaw: [9e6, 0]
+Q_yaw: [3e8, 0]
 R_yaw: [1]
 max_pitch_acc: 100
 Q_pitch: [9e6, 0]

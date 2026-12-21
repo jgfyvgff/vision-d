@@ -13,14 +13,19 @@
 
 namespace auto_aim
 {
+namespace
+{
+constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+}  // namespace
+
 Aimer::Aimer(const std::string & config_path)
 : left_yaw_offset_(std::nullopt), right_yaw_offset_(std::nullopt)
 {
   auto yaml = YAML::LoadFile(config_path);
-  yaw_offset_ = yaml["yaw_offset"].as<double>() / 57.3;        // degree to rad
-  pitch_offset_ = yaml["pitch_offset"].as<double>() / 57.3;    // degree to rad
-  comming_angle_ = yaml["comming_angle"].as<double>() / 57.3;  // degree to rad
-  leaving_angle_ = yaml["leaving_angle"].as<double>() / 57.3;  // degree to rad
+  yaw_offset_ = yaml["yaw_offset"].as<double>() * kDegToRad;        // degree to rad
+  pitch_offset_ = yaml["pitch_offset"].as<double>() * kDegToRad;    // degree to rad
+  comming_angle_ = yaml["comming_angle"].as<double>() * kDegToRad;  // degree to rad
+  leaving_angle_ = yaml["leaving_angle"].as<double>() * kDegToRad;  // degree to rad
   decision_speed_ = yaml["decision_speed"].as<double>();
   ballistic_resistance_ = yaml["ballistic_resistance"].IsDefined()
                             ? yaml["ballistic_resistance"].as<double>()
@@ -33,8 +38,8 @@ Aimer::Aimer(const std::string & config_path)
     throw std::invalid_argument("Invalid ballistic resistance or gravity configuration");
   }
   if (yaml["left_yaw_offset"].IsDefined() && yaml["right_yaw_offset"].IsDefined()) {
-    left_yaw_offset_ = yaml["left_yaw_offset"].as<double>() / 57.3;    // degree to rad
-    right_yaw_offset_ = yaml["right_yaw_offset"].as<double>() / 57.3;  // degree to rad
+    left_yaw_offset_ = yaml["left_yaw_offset"].as<double>() * kDegToRad;    // degree to rad
+    right_yaw_offset_ = yaml["right_yaw_offset"].as<double>() * kDegToRad;  // degree to rad
     tools::logger()->info("[Aimer] successfully loading shootmode");
   }
 }
@@ -313,22 +318,48 @@ AimPoint Aimer::choose_aim_point(
   double coming_angle, leaving_angle;
   if (target.name == ArmorName::outpost) {
     // 前哨站三板间隔 120°，85°+40°=125° 消除切板死区，避免 Aimer 周期性断控 140ms。
-    coming_angle = 85 / 57.3;
-    leaving_angle = 40 / 57.3;
+    coming_angle = 85.0 * kDegToRad;
+    leaving_angle = 40.0 * kDegToRad;
   } else {
     coming_angle = comming_angle_;
     leaving_angle = leaving_angle_;
   }
 
-  // 在小陀螺时，一侧的装甲板不断出现，另一侧的装甲板不断消失，显然前者被打中的概率更高
-  for (int i = 0; i < armor_num; i++) {
-    if (std::abs(delta_angle_list[i]) > coming_angle) continue;
-    if (ekf_x[7] > 0 && delta_angle_list[i] < leaving_angle)
-      return {true, armor_xyza_list[i], i};
-    if (ekf_x[7] < 0 && delta_angle_list[i] > -leaving_angle)
-      return {true, armor_xyza_list[i], i};
+  // 在小陀螺时，按旋转方向分别约束入板侧 (-coming_angle) 与离板侧 (+leaving_angle) 窗口，
+  // 避免 leaving_angle > coming_angle 时被对称 abs(delta_angle) > coming_angle 截断产生死区；
+  // 双板同时落入重叠区时，统一选择 |delta_angle| 更小（更正对）的板，消除板号顺序不对称。
+  int best_window_id = -1;
+  double best_window_abs = 0.0;
+  int nearest_id = -1;
+  double nearest_abs = 0.0;
+  for (int i = 0; i < static_cast<int>(armor_num); i++) {
+    const double delta = delta_angle_list[i];
+    const double abs_delta = std::abs(delta);
+    if (nearest_id < 0 || abs_delta < nearest_abs) {
+      nearest_id = i;
+      nearest_abs = abs_delta;
+    }
+
+    bool in_window = false;
+    if (ekf_x[7] > 0.0) {
+      in_window = (delta >= -coming_angle && delta <= leaving_angle);
+    } else if (ekf_x[7] < 0.0) {
+      in_window = (delta >= -leaving_angle && delta <= coming_angle);
+    } else {
+      in_window = (abs_delta <= std::max(coming_angle, leaving_angle));
+    }
+    if (in_window && (best_window_id < 0 || abs_delta < best_window_abs)) {
+      best_window_id = i;
+      best_window_abs = abs_delta;
+    }
   }
 
+  if (best_window_id >= 0) {
+    return {true, armor_xyza_list[best_window_id], best_window_id};
+  }
+  if (nearest_id >= 0) {
+    return {true, armor_xyza_list[nearest_id], nearest_id};
+  }
   return {false, armor_xyza_list[0], -1};
 }
 

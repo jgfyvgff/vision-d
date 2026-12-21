@@ -196,21 +196,22 @@ planner_fire_stop_lead_ms: 20 # ms；拨弹盘停转提前量（配合 allow_pre
 planner_fire_allow_preview_switch: true # 允许换板预览前半段(tx_phase==1 且真实反馈仍对准旧板)继续开火，回收云台滞后浪费的射击时间
 planner_tx_follow_rate_deg_s: 35 # 普通跟踪阶段异常恢复限速；切板 MPC 不限制角速度
 planner_switch_preview_tx_enabled: true # 两帧确认后由 TX MPC 跟踪 Planner 统一时间轴预览；按当前板 TX 偏差门控开火
+planner_tx_continuous_mpc: true # 整段连续 TX MPC：全程滚动跟踪预览轨迹并单调锚定换板时刻，消除切入时机抖动与换板突刺
 # TX 前馈缩放只影响最终发送量；每轴、每类独立配置，单位为比例，范围 [0, 1]。
 planner_tx_yaw_velocity_ff_scale: 1.0 # Yaw 速度前馈缩放
 planner_tx_pitch_velocity_ff_scale: 1.0 # Pitch 速度前馈缩放
 planner_tx_yaw_acceleration_ff_scale: 0.2 # Yaw 加速度前馈缩放；当前实机观察值
 planner_tx_pitch_acceleration_ff_scale: 0.2 # Pitch 加速度前馈缩放；当前实机观察值
-planner_switch_preview_window_steps: 8 # 预测步长为 10 ms；8 步即 80 ms 云台换板平滑窗口（与开火延迟解耦）
-planner_tx_max_yaw_acc_rad_s2: 50 # 实际发送角的加速度上限，与主 Planner 的 max_yaw_acc 独立
+planner_switch_preview_window_steps: 6 # 预测步长为 10 ms；6 步即 60 ms 换板平滑窗口，兼顾 12 rad/s 超高速周期
+planner_tx_max_yaw_acc_rad_s2: 150 # 实际发送角的加速度上限（实机阶跃实测能力约 200 rad/s²）
 planner_max_iter: 60 # TinyMPC 每帧最大迭代次数
-planner_tx_mpc_rho: 1.0 # TX MPC ADMM 惩罚参数；独立于主 Planner solver
+planner_tx_mpc_rho: 3.0 # TX MPC ADMM 惩罚参数（配 Q_yaw=2e8 实测收敛率 99.2%；>=10 会触发对偶残差不收敛）
 planner_gimbal_response_delay_ms: 50 # ms；按步兵真机 wire_trace_events TX/RX 最小 MAE (45 ms) 对齐
 planner_preview_max_advance_deg: 0 # deg，0 表示关闭换板提前过渡
 planner_preview_advance_rate_deg_s: 0 # deg/s，提前过渡的最大变化率
-max_yaw_acc: 50 # rad/s²；主 Planner yaw 约束，不控制最终 TX 换板过渡
+max_yaw_acc: 150 # rad/s²；主 Planner yaw 约束，与 TX MPC 保持一致
 planner_switch_settle_tolerance_deg: 0.4 # deg；仅原版 Planner 入口的切板追赶恢复条件
-Q_yaw: [9e6, 0]
+Q_yaw: [2e8, 0] # LQR 带宽 ~19 Hz（原 9e6 仅 8.7 Hz，会低通滤平 12 rad/s 7.7 Hz 锯齿波）
 R_yaw: [1]
 max_pitch_acc: 100 # rad/s²
 Q_pitch: [9e6, 0]

@@ -492,6 +492,51 @@ double preview_yaw_velocity(const SwitchPreview & preview, double index)
   const double second = preview.yaw_vel_rad_s[static_cast<std::size_t>(whole + 1)];
   return first + fraction * (second - first);
 }
+
+// 整段连续 MPC 采样：同板区间线性插值；跨板边界严禁把两块不同装甲板线性混合，
+// 而是沿各自所在装甲板的真实角速度单侧外推，消除换板瞬间的虚假中点与突刺。
+void preview_sample_no_cross_smear(
+  const SwitchPreview & preview, double index,
+  double & out_yaw_wrapped, double & out_vel, int & out_armor_id)
+{
+  const double last_index = static_cast<double>(HORIZON - 1);
+  if (index <= 0.0) {
+    out_armor_id = preview.armor_id[0];
+    out_vel = preview.yaw_vel_rad_s[0];
+    out_yaw_wrapped = tools::limit_rad(preview.yaw_rad[0] + index * DT * out_vel);
+    return;
+  }
+  if (index >= last_index) {
+    const std::size_t last = static_cast<std::size_t>(HORIZON - 1);
+    out_armor_id = preview.armor_id[last];
+    out_vel = preview.yaw_vel_rad_s[last];
+    out_yaw_wrapped = tools::limit_rad(
+      preview.yaw_rad[last] + (index - last_index) * DT * out_vel);
+    return;
+  }
+  const int whole = static_cast<int>(std::floor(index));
+  const double fraction = index - whole;
+  const std::size_t lo = static_cast<std::size_t>(whole);
+  const std::size_t hi = static_cast<std::size_t>(whole + 1);
+  if (preview.armor_id[lo] == preview.armor_id[hi]) {
+    out_armor_id = preview.armor_id[lo];
+    out_yaw_wrapped = tools::limit_rad(
+      preview.yaw_rad[lo] +
+      fraction * tools::limit_rad(preview.yaw_rad[hi] - preview.yaw_rad[lo]));
+    out_vel = preview.yaw_vel_rad_s[lo] +
+      fraction * (preview.yaw_vel_rad_s[hi] - preview.yaw_vel_rad_s[lo]);
+  } else if (fraction < 0.5) {
+    out_armor_id = preview.armor_id[lo];
+    out_vel = preview.yaw_vel_rad_s[lo];
+    out_yaw_wrapped = tools::limit_rad(
+      preview.yaw_rad[lo] + fraction * DT * out_vel);
+  } else {
+    out_armor_id = preview.armor_id[hi];
+    out_vel = preview.yaw_vel_rad_s[hi];
+    out_yaw_wrapped = tools::limit_rad(
+      preview.yaw_rad[hi] + (fraction - 1.0) * DT * out_vel);
+  }
+}
 }  // namespace
 
 Planner::Planner(
@@ -579,6 +624,18 @@ Planner::Planner(
   tx_follow_rate_rad_s_ = tx_follow_rate_deg_s * 3.14159265358979323846 / 180.0;
   switch_preview_tx_enabled_ = yaml["planner_switch_preview_tx_enabled"].IsDefined()
     ? yaml["planner_switch_preview_tx_enabled"].as<bool>() : false;
+  tx_continuous_mpc_enabled_ = yaml["planner_tx_continuous_mpc"].IsDefined()
+    ? yaml["planner_tx_continuous_mpc"].as<bool>() : false;
+  if (tx_continuous_mpc_enabled_ && !switch_preview_tx_enabled_) {
+    throw std::invalid_argument(
+      "planner_tx_continuous_mpc requires planner_switch_preview_tx_enabled: true");
+  }
+  if (tx_continuous_mpc_enabled_) {
+    // 整段连续 MPC 启用精确二阶 B 矩阵、首步真实 dt 与跨板 u_ref 归零，消除换板突刺。
+    tx_replay_options_.corrected_tx_position_model = true;
+    tx_replay_options_.actual_dt_first_step_model = true;
+    tx_replay_options_.suppress_cross_id_u_ref = true;
+  }
   tx_mpc_rho_ = yaml["planner_tx_mpc_rho"].IsDefined()
     ? yaml["planner_tx_mpc_rho"].as<double>() : 1.0;
   if (switch_preview_tx_enabled_ && tx_follow_rate_rad_s_ <= 0.0) {
@@ -896,7 +953,87 @@ void Planner::prepare_tx_yaw(
             std::chrono::duration<double>(kTimelineLookaheadSeconds));
         const auto send_time = now + lookahead;
         const bool armor_switched = line.armor_id != armor_id;
-        if (armor_switched) {
+        bool continuous_future_switch_confirmed = false;
+        bool continuous_has_future_switch = false;
+        if (tx_continuous_mpc_enabled_) {
+            if (armor_switched) {
+                plan.tx_armor_switch = true;
+                line.armor_id = armor_id;
+                line.preview_candidate_id = -1;
+                line.preview_candidate_count = 0;
+                line.confirmed_switch_id = -1;
+                line.confirmed_switch_time_valid = false;
+                line.blend_valid = false;
+                line.settling_from_armor_switch = true;
+            }
+            const bool has_valid_preview = switch_preview && switch_preview->valid;
+            continuous_has_future_switch = has_valid_preview &&
+                switch_preview->switch_id >= 0 &&
+                switch_preview->switch_id != armor_id &&
+                switch_preview->switch_step >= 1 &&
+                switch_preview->switch_step < HORIZON &&
+                switch_preview->armor_id[
+                    static_cast<std::size_t>(switch_preview->switch_step)] ==
+                    switch_preview->switch_id;
+            if (continuous_has_future_switch) {
+                if (switch_preview->switch_id == line.confirmed_switch_id) {
+                    continuous_future_switch_confirmed = true;
+                    line.preview_candidate_id = switch_preview->switch_id;
+                    line.preview_candidate_count = 2;
+                } else if (line.preview_candidate_id == switch_preview->switch_id) {
+                    ++line.preview_candidate_count;
+                    if (line.preview_candidate_count >= 2) {
+                        line.confirmed_switch_id = switch_preview->switch_id;
+                        continuous_future_switch_confirmed = true;
+                    }
+                } else {
+                    line.preview_candidate_id = switch_preview->switch_id;
+                    line.preview_candidate_count = 1;
+                }
+                if (continuous_future_switch_confirmed) {
+                    const auto raw_sw_time = preview_origin +
+                        std::chrono::duration_cast<Clock::duration>(
+                            std::chrono::duration<double>(switch_preview->switch_step * DT));
+                    if (!line.confirmed_switch_time_valid) {
+                        line.confirmed_switch_time = raw_sw_time;
+                        line.confirmed_switch_time_valid = true;
+                    } else {
+                        // 平滑跟踪未来换板绝对时刻；临近换板（<= 60 ms）时禁止向后回跳，
+                        // 消除 10 ms 离散步长在丢帧时造成的 +acc -> -acc -> +acc 反向突刺。
+                        const double remaining_s = std::chrono::duration<double>(
+                            line.confirmed_switch_time - now).count();
+                        const double delta_s = std::chrono::duration<double>(
+                            raw_sw_time - line.confirmed_switch_time).count();
+                        constexpr double kSwitchTimeAlpha = 0.35;
+                        double step_s = kSwitchTimeAlpha * delta_s;
+                        if (remaining_s <= 0.060 && step_s > 0.0) {
+                            step_s = 0.0;
+                        }
+                        line.confirmed_switch_time +=
+                            std::chrono::duration_cast<Clock::duration>(
+                                std::chrono::duration<double>(step_s));
+                    }
+                }
+            } else {
+                line.preview_candidate_id = -1;
+                line.preview_candidate_count = 0;
+                if (!has_valid_preview ||
+                    (switch_preview->switch_id >= 0 &&
+                     switch_preview->switch_id != line.confirmed_switch_id)) {
+                    line.confirmed_switch_id = -1;
+                    line.confirmed_switch_time_valid = false;
+                }
+            }
+            // 整段连续 MPC 每一帧都运行同一套 TX MPC，不再回落 direct_tracking 分段状态机。
+            line.phase = (continuous_future_switch_confirmed &&
+                          continuous_has_future_switch &&
+                          switch_preview->switch_step <= tx_replay_options_.preview_window_steps)
+                ? TxYawLine::Phase::switching
+                : TxYawLine::Phase::settling;
+            line.trajectory_target_id =
+                (line.phase == TxYawLine::Phase::switching)
+                    ? switch_preview->switch_id : armor_id;
+        } else if (armor_switched) {
             plan.tx_armor_switch = true;
             line.armor_id = armor_id;
             line.preview_candidate_id = -1;
@@ -912,6 +1049,7 @@ void Planner::prepare_tx_yaw(
         }
 
         const bool preview_candidate =
+            !tx_continuous_mpc_enabled_ &&
             !armor_switched && line.phase == TxYawLine::Phase::tracking &&
             switch_preview && switch_preview->valid &&
             switch_preview->switch_id >= 0 &&
@@ -978,7 +1116,7 @@ void Planner::prepare_tx_yaw(
             line.preview_candidate_count = 0;
         }
 
-        if (line.phase != TxYawLine::Phase::tracking) {
+        if (tx_continuous_mpc_enabled_ || line.phase != TxYawLine::Phase::tracking) {
         // 按固定 10 ms 动力学离散化做有限时域跟踪，控制量是角加速度。
         Eigen::Matrix<double, 2, TX_MPC_HORIZON> x_ref;
         Eigen::Matrix<double, 1, TX_MPC_HORIZON - 1> u_ref;
@@ -996,9 +1134,11 @@ void Planner::prepare_tx_yaw(
         std::array<int, TX_MPC_HORIZON> reference_armor_id_to;
         reference_armor_id_from.fill(-1);
         reference_armor_id_to.fill(-1);
-        bool has_preview_reference = line.phase == TxYawLine::Phase::switching &&
+        const bool has_preview_reference =
+            (tx_continuous_mpc_enabled_ || line.phase == TxYawLine::Phase::switching) &&
             switch_preview && switch_preview->valid;
         const bool has_blend_reference =
+            !tx_continuous_mpc_enabled_ &&
             line.phase == TxYawLine::Phase::switching && line.blend_valid;
         const auto blend_reference = [&](Clock::time_point sample_time) {
             const double duration = std::chrono::duration<double>(
@@ -1067,7 +1207,56 @@ void Planner::prepare_tx_yaw(
         double previous_wrapped_yaw = 0.0;
         double previous_reference_yaw = line.yaw;
         for (int step = 0; step < TX_MPC_HORIZON; ++step) {
-            if (has_blend_reference) {
+            if (tx_continuous_mpc_enabled_ && has_preview_reference) {
+                const double offset_s = reference_offset_seconds(step);
+                const double index = previous_send_index + offset_s / DT;
+                double wrapped_yaw = 0.0;
+                double sample_vel = 0.0;
+                int sample_armor_id = armor_id;
+                if (continuous_has_future_switch && !continuous_future_switch_confirmed &&
+                    index >= static_cast<double>(switch_preview->switch_step) - 0.5) {
+                    // 未满两帧确认的新换板（静止/低速防单帧误判）：暂按当前板连续外推。
+                    const double horizon_from_current = offset_s - dt;
+                    wrapped_yaw = tools::limit_rad(
+                        raw_yaw + model_target_velocity * horizon_from_current);
+                    sample_vel = model_target_velocity;
+                    sample_armor_id = armor_id;
+                } else {
+                    preview_sample_no_cross_smear(
+                        *switch_preview, index, wrapped_yaw, sample_vel, sample_armor_id);
+                    // 单调换板时刻守卫：若离散 10 ms 预览在丢帧瞬间把已确认的换板步往后推，
+                    // 对已越过 confirmed_switch_time 的采样步直接沿新板速度外推，消除反向突刺。
+                    const auto sample_time = previous_send_time +
+                        std::chrono::duration_cast<Clock::duration>(
+                            std::chrono::duration<double>(offset_s));
+                    if (continuous_future_switch_confirmed &&
+                        continuous_has_future_switch &&
+                        line.confirmed_switch_time_valid &&
+                        sample_armor_id == armor_id &&
+                        sample_time >= line.confirmed_switch_time) {
+                        const std::size_t sw_idx =
+                            static_cast<std::size_t>(switch_preview->switch_step);
+                        const double dt_from_sw =
+                            (index - static_cast<double>(switch_preview->switch_step)) * DT;
+                        sample_armor_id = switch_preview->switch_id;
+                        sample_vel = switch_preview->yaw_vel_rad_s[sw_idx];
+                        wrapped_yaw = tools::limit_rad(
+                            switch_preview->yaw_rad[sw_idx] + dt_from_sw * sample_vel);
+                    }
+                }
+                if (step == 0) {
+                    previous_reference_yaw = line.yaw +
+                        tools::limit_rad(wrapped_yaw - tools::limit_rad(line.yaw));
+                } else {
+                    previous_reference_yaw +=
+                        tools::limit_rad(wrapped_yaw - previous_wrapped_yaw);
+                }
+                previous_wrapped_yaw = wrapped_yaw;
+                x_ref(0, step) = previous_reference_yaw;
+                x_ref(1, step) = sample_vel;
+                reference_armor_id_from[step] = sample_armor_id;
+                reference_armor_id_to[step] = sample_armor_id;
+            } else if (has_blend_reference) {
                 const auto sample_time = previous_send_time +
                     std::chrono::duration_cast<Clock::duration>(
                         std::chrono::duration<double>(
@@ -1482,11 +1671,30 @@ void Planner::prepare_tx_yaw(
         plan.tx_yaw = static_cast<float>(tools::limit_rad(output));
         plan.tx_yaw_valid = true;
         plan.tx_cross_board_follow = true;
-        plan.tx_switch_preview_active = line.phase == TxYawLine::Phase::switching;
-        plan.tx_timeline_phase =
-            line.phase == TxYawLine::Phase::switching ? 1 : 2;
         plan.tx_step_yaw_rad = std::abs(tools::limit_rad(output - previous_tx));
         plan.tx_to_raw_error_rad = std::abs(tools::limit_rad(output - raw_yaw));
+        if (tx_continuous_mpc_enabled_) {
+            const bool in_preview_window =
+                continuous_future_switch_confirmed &&
+                continuous_has_future_switch &&
+                switch_preview->switch_step <= tx_replay_options_.preview_window_steps;
+            plan.tx_switch_preview_active = in_preview_window;
+            if (in_preview_window) {
+                plan.tx_timeline_phase = 1;
+                line.phase = TxYawLine::Phase::switching;
+            } else if (plan.tx_to_raw_error_rad >= fire_thresh_) {
+                plan.tx_timeline_phase = 2;
+                line.phase = TxYawLine::Phase::settling;
+            } else {
+                plan.tx_timeline_phase = 0;
+                line.phase = TxYawLine::Phase::tracking;
+                line.settling_from_armor_switch = false;
+            }
+        } else {
+            plan.tx_switch_preview_active = line.phase == TxYawLine::Phase::switching;
+            plan.tx_timeline_phase =
+                line.phase == TxYawLine::Phase::switching ? 1 : 2;
+        }
         plan.tx_mpc_acceleration_rad_s2 = (output_velocity - old_velocity) / dt;
         plan.tx_yaw_vel_rad_s = static_cast<float>(output_velocity);
         plan.tx_yaw_acc_rad_s2 = static_cast<float>(plan.tx_mpc_acceleration_rad_s2);
@@ -1551,7 +1759,8 @@ void Planner::prepare_tx_yaw(
             plan.fire = false;
         }
         // C 组同时要求位置和相对速度匹配；A/B 离线对照保留其原门控。
-        if (line.phase == TxYawLine::Phase::settling && action_finite &&
+        if (!tx_continuous_mpc_enabled_ &&
+            line.phase == TxYawLine::Phase::settling && action_finite &&
             exit_error_below_threshold && non_replay_velocity_matched &&
             (!plan.tx_settling_velocity_gate_active ||
              plan.tx_settling_velocity_gate_pass)) {
@@ -1809,6 +2018,21 @@ void Planner::prepare_control_yaw(
         plan.tx_mpc_action_finite &&
         std::isfinite(plan.command_target_pitch - plan.pitch) &&
         std::abs(plan.command_target_pitch - plan.pitch) < fire_thresh_;
+    const bool continuous_mpc_fire_allowed =
+        tx_continuous_mpc_enabled_ &&
+        !plan.tx_yaw_spike_suppressed &&
+        eff_yaw_tol_rad > 0.0 &&
+        plan.feedback_alignment_valid &&
+        (plan.tx_execution_path == TxExecutionPath::mpc_converged ||
+         plan.tx_execution_path == TxExecutionPath::mpc_unconverged_finite) &&
+        plan.tx_mpc_action_finite &&
+        std::isfinite(plan.command_target_pitch - plan.pitch) &&
+        std::abs(plan.command_target_pitch - plan.pitch) < fire_thresh_ &&
+        (plan.tx_timeline_phase == 0 ||
+         (plan.tx_timeline_phase == 1 && fire_allow_preview_switch_) ||
+         (plan.tx_timeline_phase == 2 &&
+          std::isfinite(plan.tx_to_raw_error_rad) &&
+          plan.tx_to_raw_error_rad <= std::max(fire_thresh_, eff_yaw_tol_rad)));
     const bool normal_tracking_fire_ready =
         tx_phase_ready &&
         plan.fire_tx_execution_valid && plan.fire_tx_reference_clear &&
@@ -1820,7 +2044,8 @@ void Planner::prepare_control_yaw(
         target_reference_valid && tx_output_finite &&
         plan.fire_feedback_aligned && plan.fire_pre_switch_clear &&
         plan.planner_target_armor_id == armor_id &&
-        (normal_tracking_fire_ready || preview_switch_fire_allowed);
+        (normal_tracking_fire_ready || preview_switch_fire_allowed ||
+         continuous_mpc_fire_allowed);
 }
 
 Plan Planner::plan(Target target, double bullet_speed)
