@@ -374,6 +374,8 @@ struct Plan
   float tx_yaw_acc_rad_s2 = 0.0F;
   // 开环 Yaw->Pitch 抗耦合前馈补偿量（右手系 rad，正值=压低枪口），已叠加至最终 plan.pitch。
   float tx_yaw_to_pitch_ff_rad = 0.0F;
+  // 换板前停火瞬间是否已将下发 Pitch 提前切向新板目标高度。
+  bool tx_pitch_preview_active = false;
   bool tx_yaw_valid = false;
   TxExecutionPath tx_execution_path = TxExecutionPath::invalid;
   bool tx_yaw_spike_suppressed = false;
@@ -542,6 +544,9 @@ struct SwitchPreview
   double trajectory_base_offset_ms = 0.0;
   std::array<double, HORIZON> yaw_rad{};
   std::array<double, HORIZON> yaw_vel_rad_s{};
+  // 与 yaw_rad 同列的未来 Pitch 角度与角速度（右手系 rad / rad/s），供高低板换板提前起跑。
+  std::array<double, HORIZON> pitch_rad{};
+  std::array<double, HORIZON> pitch_vel_rad_s{};
   // 与 yaw_rad 同列的装甲 ID，供离线拟合确认单侧差分没有跨板。
   std::array<int, HORIZON> armor_id{};
 };
@@ -698,6 +703,8 @@ private:
   bool switch_preview_tx_enabled_ = false;  // 显式启用基于 Planner 预览的 TX MPC。
   // 整段连续 TX MPC：全程使用统一 TX MPC 滚动跟踪预览轨迹，消除分段状态机切入时机抖动与换板突刺。
   bool tx_continuous_mpc_enabled_ = false;
+  // 换板 Pitch 提前起跑窗口（ms；0 表示关闭）：停火后距换板 <= 该时长（或已进入 ph=1）时提前切向新板 Pitch。
+  double tx_pitch_switch_preview_ms_ = 0.0;
   // 开环 Yaw->Pitch 抗耦合前馈：利用 (tx_yaw - rx_yaw)(t - delay) 提前反向抵消高速跟板时的 Pitch 耦合甩动。
   double tx_yaw_to_pitch_ff_gain_ = 0.0;
   double tx_yaw_to_pitch_ff_delay_ms_ = 15.0;

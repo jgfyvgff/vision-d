@@ -208,6 +208,7 @@ planner_tx_yaw_to_pitch_ff_gain: 0.0
 planner_tx_yaw_to_pitch_ff_delay_ms: 15.0 # ms
 planner_tx_yaw_to_pitch_ff_max_deg: 0.6 # deg
 planner_switch_preview_window_steps: 6 # 预测步长为 10 ms；6 步即 60 ms 换板平滑窗口，兼顾 12 rad/s 超高速周期
+planner_tx_pitch_switch_preview_ms: 80.0 # ms；停火后距换板 <= 该窗口（或 Yaw 进入 ph=1）提前将 Pitch 切向新板高度，抵消高低靶 Pitch 环滞后
 planner_tx_max_yaw_acc_rad_s2: 150 # 实际发送角的加速度上限（实机阶跃实测能力约 200 rad/s²）
 planner_max_iter: 60 # TinyMPC 每帧最大迭代次数
 planner_tx_mpc_rho: 3.0 # TX MPC ADMM 惩罚参数（配 Q_yaw=2e8 实测收敛率 99.2%；>=10 会触发对偶残差不收敛）

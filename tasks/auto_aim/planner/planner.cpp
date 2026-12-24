@@ -636,6 +636,14 @@ Planner::Planner(
     throw std::invalid_argument(
       "planner_tx_continuous_mpc requires planner_switch_preview_tx_enabled: true");
   }
+  tx_pitch_switch_preview_ms_ = yaml["planner_tx_pitch_switch_preview_ms"].IsDefined()
+    ? yaml["planner_tx_pitch_switch_preview_ms"].as<double>() : 0.0;
+  if (!std::isfinite(tx_pitch_switch_preview_ms_) ||
+      tx_pitch_switch_preview_ms_ < 0.0 ||
+      tx_pitch_switch_preview_ms_ > 200.0) {
+    throw std::invalid_argument(
+      "planner_tx_pitch_switch_preview_ms must be finite and in [0, 200]");
+  }
   tx_yaw_to_pitch_ff_gain_ = yaml["planner_tx_yaw_to_pitch_ff_gain"].IsDefined()
     ? yaml["planner_tx_yaw_to_pitch_ff_gain"].as<double>() : 0.0;
   tx_yaw_to_pitch_ff_delay_ms_ = yaml["planner_tx_yaw_to_pitch_ff_delay_ms"].IsDefined()
@@ -2074,6 +2082,40 @@ void Planner::prepare_control_yaw(
         (normal_tracking_fire_ready || preview_switch_fire_allowed ||
          continuous_mpc_fire_allowed);
 
+    // 换板 Pitch 提前起跑（放在 plan.fire 判定之后）：
+    // 1. 仅在已经停火 (!plan.fire) 时生效，绝不在旧板续射期间把枪口提前抬/压偏；
+    // 2. 距换板 <= tx_pitch_switch_preview_ms_（或 Yaw 已进入 ph==1 换板预览）时，
+    //    直接将下发 plan.pitch 提前切向新板在换板时刻的目标高度，为较慢的 Pitch 环抢出响应时间；
+    // 3. 不修改 plan.feedback_pitch_error_rad，保持反馈误差与开火门控口径纯净。
+    plan.tx_pitch_preview_active = false;
+    if (tx_pitch_switch_preview_ms_ > 0.0 && !plan.fire &&
+        switch_preview != nullptr && switch_preview->valid &&
+        switch_preview->switch_step >= 1 && switch_preview->switch_step < HORIZON) {
+        const double elapsed_ms =
+            (preview_origin != std::chrono::steady_clock::time_point{})
+              ? std::max(
+                  0.0,
+                  std::chrono::duration<double>(now - preview_origin).count() * 1000.0)
+              : 0.0;
+        const double remaining_to_switch_ms =
+            static_cast<double>(switch_preview->switch_step) * DT * 1000.0 - elapsed_ms;
+        if (plan.tx_timeline_phase == 1 ||
+            (remaining_to_switch_ms >= 0.0 &&
+             remaining_to_switch_ms <= tx_pitch_switch_preview_ms_ + 1e-6)) {
+            const auto target_step = static_cast<std::size_t>(switch_preview->switch_step);
+            const double preview_pitch = switch_preview->pitch_rad[target_step];
+            const double preview_pitch_vel = switch_preview->pitch_vel_rad_s[target_step];
+            if (std::isfinite(preview_pitch)) {
+                plan.pitch = static_cast<float>(preview_pitch);
+                if (std::isfinite(preview_pitch_vel)) {
+                    plan.pitch_vel = static_cast<float>(preview_pitch_vel);
+                }
+                plan.pitch_acc = 0.0F;
+                plan.tx_pitch_preview_active = true;
+            }
+        }
+    }
+
     // 开环 Yaw->Pitch 抗耦合前馈放在开火门控之后叠加：
     // 1. 不污染 plan.feedback_pitch_error_rad 与 command_target_pitch - pitch 门控；
     // 2. 纯开环吃 Yaw 追踪差 (tx_yaw - feedback.yaw)，不会引入 Pitch 闭环自激；
@@ -2533,6 +2575,8 @@ Plan Planner::plan(
       for (int step = 0; step < HORIZON; ++step) {
         switch_preview->yaw_rad[step] = tools::limit_rad(traj(0, step) + yaw0);
         switch_preview->yaw_vel_rad_s[step] = traj(1, step);
+        switch_preview->pitch_rad[step] = traj(2, step);
+        switch_preview->pitch_vel_rad_s[step] = traj(3, step);
       }
     }
     Eigen::Vector2d yaw_x0(tools::limit_rad(state.yaw - yaw0), state.yaw_vel);
