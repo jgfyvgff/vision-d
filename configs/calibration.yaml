@@ -16,8 +16,9 @@ bullet_speed_canid: 0x110
 send_canid: 0xff
 can_interface: "can0"
 
-com_port: "/dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_206C327D4232-if00"
+com_port: "/dev/serial/by-id/usb-STMicroelectronics_STM32_Virtual_ComPort_395F39333135-if00"
 gimbal_command_enabled: false # 仅接收下位机状态，不发送云台或发射指令
+gimbal_pitch_positive_up: true # 哨兵实测 +3°=抬头，必须为 true 否则手眼采图 Pitch 极性相反
 
-camera_matrix: [1799.055003350798, 0, 698.8962929444217, 0, 1798.175136461512, 560.23292684350861, 0, 0, 1]
-distort_coeffs: [-0.067738816686338937, 0.12207622217626488, -0.00067153590765319047, -0.0012870968246067166, 0]
+camera_matrix: [2315.1463131591986, 0, 714.29455794439241, 0, 2318.094174749122, 544.04954430252303, 0, 0, 1]
+distort_coeffs: [-0.10729067838872824, 0.17509125643365922, -0.002480281802816682, -0.0017358089419586089, 0]

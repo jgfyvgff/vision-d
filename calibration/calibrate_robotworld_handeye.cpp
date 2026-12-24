@@ -12,7 +12,8 @@
 const std::string keys =
   "{help h usage ? |                          | 输出命令行参数说明}"
   "{config-path c  | configs/calibration.yaml | yaml配置文件路径 }"
-  "{@input-folder  | assets/img_with_q        | 输入文件夹路径   }";
+  "{@input-folder  | assets/img_with_q        | 输入文件夹路径   }"
+  "{no-show        | false                    | 跳过窗口预览直接解算 }";
 
 std::vector<cv::Point3f> centers_3d(const cv::Size & pattern_size, const float center_distance)
 {
@@ -42,7 +43,7 @@ void load(
   const std::string & input_folder, const std::string & config_path,
   std::vector<double> & R_gimbal2imubody_data, std::vector<cv::Mat> & R_world2gimbal_list,
   std::vector<cv::Mat> & t_world2gimbal_list, std::vector<cv::Mat> & rvecs,
-  std::vector<cv::Mat> & tvecs)
+  std::vector<cv::Mat> & tvecs, bool no_show)
 {
   // 读取yaml参数
   auto yaml = YAML::LoadFile(config_path);
@@ -92,10 +93,12 @@ void load(
     }
 
     // 显示识别结果
-    cv::drawChessboardCorners(drawing, pattern_size, centers_2d, success);
-    cv::resize(drawing, drawing, {}, 0.5, 0.5);  // 显示时缩小图片尺寸
-    cv::imshow("Press any to continue", drawing);
-    cv::waitKey(0);
+    if (!no_show) {
+      cv::drawChessboardCorners(drawing, pattern_size, centers_2d, success);
+      cv::resize(drawing, drawing, {}, 0.5, 0.5);  // 显示时缩小图片尺寸
+      cv::imshow("Press any to continue", drawing);
+      cv::waitKey(0);
+    }
 
     // 输出识别结果
     fmt::print("[{}] {}\n", success ? "success" : "failure", img_path);
@@ -164,6 +167,7 @@ int main(int argc, char * argv[])
   }
   auto input_folder = cli.get<std::string>(0);
   auto config_path = cli.get<std::string>("config-path");
+  const bool no_show = cli.get<bool>("no-show");
 
   // 从输入文件夹中加载标定所需的数据
   std::vector<double> R_gimbal2imubody_data;
@@ -171,7 +175,7 @@ int main(int argc, char * argv[])
   std::vector<cv::Mat> rvecs, tvecs;
   load(
     input_folder, config_path, R_gimbal2imubody_data, R_world2gimbal_list, t_world2gimbal_list,
-    rvecs, tvecs);
+    rvecs, tvecs, no_show);
 
   // 手眼标定
   cv::Mat R_gimbal2camera, t_gimbal2camera;
