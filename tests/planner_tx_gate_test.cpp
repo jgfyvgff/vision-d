@@ -19,6 +19,33 @@ void require(bool condition, const char * message)
     if (!condition) throw std::runtime_error(message);
 }
 
+const std::string & legacy_sentry_config_path()
+{
+    static const std::string path = []() {
+        auto yaml = tools::load("configs/sentry_srm.yaml");
+        yaml["planner_tx_continuous_mpc"] = false;
+        yaml["planner_switch_preview_window_steps"] = 8;
+        yaml["planner_tx_max_yaw_acc_rad_s2"] = 50.0;
+        yaml["planner_tx_mpc_rho"] = 1.0;
+        yaml["Q_yaw"] = std::vector<double>{9e6, 0.0};
+        yaml["max_pitch_acc"] = 100.0;
+        yaml["ballistic_resistance"] = 0.092;
+        yaml["planner_fire_feedback_armor_width_ratio"] = 0.0;
+        yaml["planner_fire_feedback_yaw_tolerance_deg"] = 0.0;
+        yaml["planner_fire_feedback_pitch_tolerance_deg"] = 0.0;
+        yaml["planner_fire_stop_lead_ms"] = 0.0;
+        yaml["planner_fire_allow_preview_switch"] = false;
+        yaml["comming_angle"] = 65.0;
+        yaml["leaving_angle"] = 30.0;
+        yaml["decision_speed"] = 14.0;
+        const std::string out_path = "/tmp/planner_tx_gate_legacy_sentry.yaml";
+        std::ofstream out(out_path);
+        out << yaml;
+        return out_path;
+    }();
+    return path;
+}
+
 double degrees(double radians)
 {
     return radians / kRadPerDegree;
@@ -49,7 +76,7 @@ auto_aim::Plan prepare(
 
 void test_single_frame_and_continuous_follow()
 {
-    auto_aim::Planner planner("configs/sentry_srm.yaml");
+    auto_aim::Planner planner(legacy_sentry_config_path());
     require(prepare(planner, 0, 0.0).tx_yaw_valid, "initial TX yaw must be valid");
 
     const auto spike = prepare(planner, 10, 1.0);
@@ -92,7 +119,7 @@ void test_single_frame_and_continuous_follow()
 
 void test_committed_preview_crosses_armor_switch()
 {
-    auto_aim::Planner planner("configs/sentry_srm.yaml");
+    auto_aim::Planner planner(legacy_sentry_config_path());
     auto_aim::SwitchPreview preview{};
     preview.valid = true;
     preview.switch_step = 5;
@@ -165,7 +192,7 @@ void test_offline_replay_variants()
 
     auto_aim::TxReplayOptions original_options;
     original_options.preview_window_steps = 10;
-    auto_aim::Planner original("configs/sentry_srm.yaml", original_options);
+    auto_aim::Planner original(legacy_sentry_config_path(), original_options);
     prepare(original, 0, 0.0, 0, 1, &preview);
     prepare(original, 10, 0.0, 0, 1, &preview);
     require(prepare(original, 20, 0.0, 0, 1, &preview).tx_timeline_phase == 0,
@@ -179,7 +206,7 @@ void test_offline_replay_variants()
         configured_preview.yaw_rad[static_cast<std::size_t>(index)] =
             index < 8 ? 0.0 : 5.0 * kRadPerDegree;
     }
-    auto_aim::Planner configured("configs/sentry_srm.yaml");
+    auto_aim::Planner configured(legacy_sentry_config_path());
     prepare(configured, 0, 0.0, 0, 1, &configured_preview);
     prepare(configured, 10, 0.0, 0, 1, &configured_preview);
     require(prepare(configured, 20, 0.0, 0, 1, &configured_preview)
@@ -196,7 +223,7 @@ void test_offline_replay_variants()
     }
     auto_aim::TxReplayOptions five_step_options;
     five_step_options.preview_window_steps = 5;
-    auto_aim::Planner five_step("configs/sentry_srm.yaml", five_step_options);
+    auto_aim::Planner five_step(legacy_sentry_config_path(), five_step_options);
     prepare(five_step, 0, 0.0, 0, 1, &early_preview);
     prepare(five_step, 10, 0.0, 0, 1, &early_preview);
     require(prepare(five_step, 20, 0.0, 0, 1, &early_preview).tx_timeline_phase == 1,
@@ -205,7 +232,7 @@ void test_offline_replay_variants()
     auto_aim::TxReplayOptions b_options;
     b_options.preview_window_steps = 14;
     b_options.yaw_velocity_weight = 0.0;
-    auto_aim::Planner wider("configs/sentry_srm.yaml", b_options);
+    auto_aim::Planner wider(legacy_sentry_config_path(), b_options);
     prepare(wider, 0, 0.0, 0, 1, &preview);
     prepare(wider, 10, 0.0, 0, 1, &preview);
     const auto b = prepare(wider, 20, 0.0, 0, 1, &preview);
@@ -213,7 +240,7 @@ void test_offline_replay_variants()
         "B must commit the wider preview without blending");
 
     b_options.blend_duration_ms = 120.0;
-    auto_aim::Planner blended("configs/sentry_srm.yaml", b_options);
+    auto_aim::Planner blended(legacy_sentry_config_path(), b_options);
     prepare(blended, 0, 0.0, 0, 1, &preview);
     prepare(blended, 10, 0.0, 0, 1, &preview);
     const auto c = prepare(blended, 20, 0.0, 0, 1, &preview);
@@ -227,7 +254,7 @@ void test_offline_replay_variants()
         "C must retain the frozen reference after confirmation");
 
     b_options.yaw_velocity_weight = 5000.0;
-    auto_aim::Planner weighted("configs/sentry_srm.yaml", b_options);
+    auto_aim::Planner weighted(legacy_sentry_config_path(), b_options);
     prepare(weighted, 0, 0.0, 0, 1, &preview);
     prepare(weighted, 10, 0.0, 0, 1, &preview);
     const auto d = prepare(weighted, 20, 0.0, 0, 1, &preview);
@@ -237,7 +264,7 @@ void test_offline_replay_variants()
 
 void test_planner_solver_layout_modes()
 {
-    auto_aim::Planner three_solver("configs/sentry_srm.yaml");
+    auto_aim::Planner three_solver(legacy_sentry_config_path());
     require(three_solver.mode() == auto_aim::PlannerMode::three_solver,
         "the default Planner layout must remain three_solver");
     require(three_solver.has_main_yaw_solver() &&
@@ -245,7 +272,7 @@ void test_planner_solver_layout_modes()
         "three_solver must allocate all three MPC solvers");
 
     auto_aim::Planner tx_pitch_only(
-        "configs/sentry_srm.yaml", {}, auto_aim::PlannerMode::tx_pitch_only);
+        legacy_sentry_config_path(), {}, auto_aim::PlannerMode::tx_pitch_only);
     require(tx_pitch_only.mode() == auto_aim::PlannerMode::tx_pitch_only,
         "the explicit two-solver layout must be retained");
     require(!tx_pitch_only.has_main_yaw_solver() &&
@@ -274,7 +301,7 @@ void test_planner_solver_layout_modes()
 
 void test_opposite_direction_and_legacy_config()
 {
-    auto_aim::Planner follow("configs/sentry_srm.yaml");
+    auto_aim::Planner follow(legacy_sentry_config_path());
     prepare(follow, 0, 0.0);
     require(prepare(follow, 10, 1.0).tx_yaw_spike_suppressed,
         "first positive spike must be rejected");
@@ -302,7 +329,7 @@ void test_opposite_direction_and_legacy_config()
 void test_settling_velocity_gate_and_reversal_no_runaway()
 {
     auto_aim::Planner planner(
-        "configs/sentry_srm.yaml", {}, auto_aim::PlannerMode::tx_pitch_only);
+        legacy_sentry_config_path(), {}, auto_aim::PlannerMode::tx_pitch_only);
 
     auto step_target = [&](int elapsed_ms, double yaw_deg, double vel_deg_s, int armor_id) {
         auto_aim::Plan plan{};
@@ -359,7 +386,7 @@ void test_settling_velocity_gate_and_reversal_no_runaway()
     // 2. 模拟直跟阶段目标突然反向（如折返平移靶 +45 -> -45 deg/s，60 Hz dt=17ms），
     //    验证不会卡死在 rejected_count=1 沿旧斜率飞车。
     auto_aim::Planner reversal_planner(
-        "configs/sentry_srm.yaml", {}, auto_aim::PlannerMode::tx_pitch_only);
+        legacy_sentry_config_path(), {}, auto_aim::PlannerMode::tx_pitch_only);
     auto step_rev = [&](int elapsed_ms, double yaw_deg, double vel_deg_s) {
         auto_aim::Plan plan{};
         plan.control = true;
@@ -402,7 +429,7 @@ void test_settling_velocity_gate_and_reversal_no_runaway()
     // 3. 模拟 60 Hz 下高速小陀螺单板弧线（ω=8 rad/s，幅值 6 deg，二阶角加速度 ~384 deg/s²），
     //    验证解析速度前馈能消除曲率滞后，使直跟段保持在 fire_thresh_ 内高占空比开火。
     auto_aim::Planner curve_planner(
-        "configs/sentry_srm.yaml", {}, auto_aim::PlannerMode::tx_pitch_only);
+        legacy_sentry_config_path(), {}, auto_aim::PlannerMode::tx_pitch_only);
     constexpr double kOmega = 8.0;
     constexpr double kAmpRad = 6.0 * kRadPerDegree;
     int fired_frames = 0;
@@ -436,8 +463,8 @@ void test_settling_velocity_gate_and_reversal_no_runaway()
 void test_fast_approaching_target_far_horizon_clamped()
 {
     auto_aim::Planner planner(
-        "configs/sentry_srm.yaml", {}, auto_aim::PlannerMode::tx_pitch_only);
-    auto_aim::Aimer aimer("configs/sentry_srm.yaml");
+        legacy_sentry_config_path(), {}, auto_aim::PlannerMode::tx_pitch_only);
+    auto_aim::Aimer aimer(legacy_sentry_config_path());
     // 目标在 2.6 m 处以 -3.5 m/s 直冲我方，约 0.74 s 后匀速外推穿身（< 1.0 s HORIZON）。
     // 当前步（next_step=2）仍完全可打，远期外推步应末端保持而不抛 Unsolvable 丢控。
     Eigen::VectorXd state(13);
@@ -455,7 +482,7 @@ void test_fast_approaching_target_far_horizon_clamped()
 void test_settling_observed_velocity_eliminates_acceleration_lag()
 {
     auto_aim::Planner planner(
-        "configs/sentry_srm.yaml", {}, auto_aim::PlannerMode::tx_pitch_only);
+        legacy_sentry_config_path(), {}, auto_aim::PlannerMode::tx_pitch_only);
     auto step = [&](int elapsed_ms, double yaw_deg, double model_vel_deg_s, int armor_id) {
         auto_aim::Plan plan{};
         plan.control = true;
