@@ -211,6 +211,7 @@ planner_tx_yaw_to_pitch_ff_gain: 0.0
 planner_tx_yaw_to_pitch_ff_delay_ms: 15.0 # ms
 planner_tx_yaw_to_pitch_ff_max_deg: 0.6 # deg
 planner_switch_preview_window_steps: 6 # 预测步长为 10 ms；6 步即 60 ms 换板平滑窗口，兼顾 12 rad/s 超高速周期
+planner_tx_pitch_switch_preview_ms: 80.0 # ms；停火后距换板 <= 该窗口（或 Yaw 进入 ph=1）提前将 Pitch 切向新板高度，抵消高低靶 Pitch 环滞后
 planner_tx_max_yaw_acc_rad_s2: 150 # 实际发送角的加速度上限（按哨兵云台能力实测微调）
 planner_max_iter: 60 # TinyMPC 每帧最大迭代次数
 planner_tx_mpc_rho: 3.0 # TX MPC ADMM 惩罚参数（配 Q_yaw=2e8 实测收敛率 99.2%）
@@ -219,7 +220,7 @@ planner_preview_max_advance_deg: 0 # deg，0 表示关闭换板提前过渡
 planner_preview_advance_rate_deg_s: 0 # deg/s，提前过渡的最大变化率
 max_yaw_acc: 50 # rad/s²；主 Planner yaw 约束
 planner_switch_settle_tolerance_deg: 0.4 # deg；仅原版 Planner 入口的切板追赶恢复条件
-Q_yaw: [2e8, 4e4] # LQR 带宽 ~19 Hz；补齐临界阻尼速度权重 Qv=4e4 (zeta≈1.1)，消除换板前反扎(-0.25°)与顶点过冲(+0.42°)
+Q_yaw: [2e8, 5e3] # LQR 带宽 ~19 Hz；兼顾 12 rad/s 摆幅保留(84.6%/57.4%门控通过)与慢速换板抑振（4e4 在 12 rad/s 过阻尼削幅至 68%）
 R_yaw: [1]
 max_pitch_acc: 50 # rad/s²
 Q_pitch: [9e6, 0]

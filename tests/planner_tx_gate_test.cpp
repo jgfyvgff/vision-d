@@ -1079,6 +1079,113 @@ void test_tx_yaw_to_pitch_open_loop_feedforward()
     require(std::abs(degrees(p_reset.tx_yaw_to_pitch_ff_rad)) < 1e-6,
         "reset_tx_yaw must clear Yaw->Pitch feedforward history");
 }
+
+void test_tx_pitch_switch_preview_head_start()
+{
+    const std::string cfg_path = "/tmp/test_tx_pitch_switch_preview.yaml";
+    {
+        auto yaml = tools::load("configs/sentry_srm.yaml");
+        yaml["planner_switch_preview_tx_enabled"] = true;
+        yaml["planner_tx_continuous_mpc"] = true;
+        yaml["planner_tx_follow_rate_deg_s"] = 35.0;
+        yaml["planner_fire_feedback_armor_width_ratio"] = 0.75;
+        yaml["planner_fire_stop_lead_ms"] = 20.0;
+        yaml["planner_fire_allow_preview_switch"] = true;
+        yaml["planner_switch_preview_window_steps"] = 6;
+        yaml["planner_tx_pitch_switch_preview_ms"] = 80.0;
+        yaml["planner_tx_yaw_to_pitch_ff_gain"] = 0.0;
+        std::ofstream out(cfg_path);
+        out << yaml;
+    }
+
+    auto_aim::Planner planner(cfg_path, {}, auto_aim::PlannerMode::tx_pitch_only);
+    const double old_pitch_rad = 1.5 * kRadPerDegree;
+    const double new_pitch_rad = -0.2 * kRadPerDegree;
+
+    auto make_preview = [&](int switch_step) {
+        auto_aim::SwitchPreview pv{};
+        pv.valid = true;
+        pv.switch_step = switch_step;
+        pv.switch_id = 1;
+        for (int s = 0; s < auto_aim::HORIZON; ++s) {
+            const bool after = (switch_step >= 0 && s >= switch_step);
+            pv.armor_id[static_cast<std::size_t>(s)] = after ? 1 : 0;
+            pv.yaw_rad[static_cast<std::size_t>(s)] = (after ? 26.0 : 20.0) * kRadPerDegree;
+            pv.yaw_vel_rad_s[static_cast<std::size_t>(s)] = 0.0;
+            pv.pitch_rad[static_cast<std::size_t>(s)] = after ? new_pitch_rad : old_pitch_rad;
+            pv.pitch_vel_rad_s[static_cast<std::size_t>(s)] = 0.0;
+        }
+        return pv;
+    };
+
+    auto run_frame = [&](int t_ms, int switch_step, bool fb_aligned) {
+        auto_aim::Plan plan{};
+        plan.control = true;
+        plan.fire = true;
+        plan.diagnostic_valid = true;
+        plan.pitch_solver_status = 0;
+        plan.planner_target_armor_id = 0;
+        plan.command_target_yaw_reference_valid = true;
+        plan.command_target_yaw = static_cast<float>(20.0 * kRadPerDegree);
+        plan.command_target_yaw_vel = 0.0F;
+        plan.command_target_pitch = static_cast<float>(old_pitch_rad);
+        plan.command_target_pitch_vel = 0.0F;
+        plan.command_target_pitch_acc = 0.0F;
+        plan.yaw = plan.command_target_yaw;
+        plan.pitch = static_cast<float>(old_pitch_rad);
+        plan.feedback_alignment_valid = true;
+        plan.feedback_yaw_error_rad = fb_aligned ? 0.0 : 2.0 * kRadPerDegree;
+        plan.feedback_pitch_error_rad = 0.0;
+        plan.fire_feedback_armor_half_width_rad = 1.5 * kRadPerDegree;
+        plan.fire_feedback_armor_half_height_rad = 1.2 * kRadPerDegree;
+        plan.preview_switch_step = switch_step;
+        plan.preview_switch_id = 1;
+
+        auto_aim::PlannerState fb{};
+        fb.yaw = 20.0 * kRadPerDegree;
+        fb.pitch = old_pitch_rad;
+
+        const auto pv = make_preview(switch_step);
+        const auto tp = std::chrono::steady_clock::time_point{} + std::chrono::milliseconds(t_ms);
+        planner.prepare_control_yaw(plan, 1, 0, fb, tp, &pv, tp);
+        return plan;
+    };
+
+    // 第 0 帧建线，第 1 帧进入稳态开火（换板在 150 ms 外 -> 不应提前动 Pitch）。
+    (void)run_frame(0, 15, true);
+    const auto far_fire = run_frame(10, 15, true);
+    require(far_fire.fire, "far-from-switch aligned frame must allow firing");
+    require(!far_fire.tx_pitch_preview_active,
+        "pitch preview must stay inactive when switch is > 80ms away");
+    require(std::abs(far_fire.pitch - old_pitch_rad) < 1e-4,
+        "pitch must remain on old plate when switch is far away");
+
+    // 换板在 60 ms 内但仍在合法开火（fire == true）-> 绝不能提前拉偏 Pitch。
+    const auto near_firing = run_frame(20, 6, true);
+    require(near_firing.fire, "aligned frame with switch at 60ms (> 40ms stop window) must keep firing");
+    require(!near_firing.tx_pitch_preview_active,
+        "pitch preview must NOT activate while still firing at old plate");
+    require(std::abs(near_firing.pitch - old_pitch_rad) < 1e-4,
+        "pitch must stay on old plate while still firing");
+
+    // 换板进入 40 ms 提前停火窗口（fire == false）-> 立即把 Pitch 提前切向新板高度，且不污染反馈误差。
+    const auto pre_switch_stopped = run_frame(30, 4, true);
+    require(!pre_switch_stopped.fire, "pre-switch stop lead must stop firing at 40ms before switch");
+    require(pre_switch_stopped.tx_pitch_preview_active,
+        "pitch preview must activate immediately once fire stops within 80ms of switch");
+    require(std::abs(pre_switch_stopped.pitch - new_pitch_rad) < 1e-4,
+        "pitch must jump to new plate preview pitch for head start");
+    require(std::abs(pre_switch_stopped.feedback_pitch_error_rad) < 1e-6,
+        "pitch preview must not corrupt feedback_pitch_error_rad");
+
+    // 换板在 70 ms 处且当前未对准停火（fire == false）-> 同样提前起跑 Pitch。
+    const auto unaligned_near = run_frame(40, 7, false);
+    require(!unaligned_near.fire, "unaligned feedback must keep fire off");
+    require(unaligned_near.tx_pitch_preview_active,
+        "stopped frame within 80ms window must activate pitch head start");
+    require(std::abs(unaligned_near.pitch - new_pitch_rad) < 1e-4,
+        "unaligned stopped frame within 80ms must command new plate pitch");
+}
 }  // namespace
 
 int main()
@@ -1097,5 +1204,6 @@ int main()
     test_aimer_asymmetric_window_no_tilt_deadzone();
     test_barrel_z_offset_distance_adaptive_pitch();
     test_tx_yaw_to_pitch_open_loop_feedforward();
+    test_tx_pitch_switch_preview_head_start();
     return 0;
 }
