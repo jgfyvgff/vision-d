@@ -220,7 +220,7 @@ planner_preview_max_advance_deg: 0 # deg，0 表示关闭换板提前过渡
 planner_preview_advance_rate_deg_s: 0 # deg/s，提前过渡的最大变化率
 max_yaw_acc: 50 # rad/s²；主 Planner yaw 约束，与 TX MPC 保持一致
 planner_switch_settle_tolerance_deg: 0.4 # deg；仅原版 Planner 入口的切板追赶恢复条件
-Q_yaw: [2e8, 4e4] # LQR 带宽 ~19 Hz；补齐临界阻尼速度权重 Qv=4e4 (zeta≈1.1)，消除换板前反扎(-0.25°)与顶点过冲(+0.42°)
+Q_yaw: [2e8, 5e3] # LQR 带宽 ~19 Hz；兼顾 12 rad/s 摆幅保留(84.6%/57.4%门控通过)与慢速换板抑振
 R_yaw: [1]
 max_pitch_acc: 50 # rad/s²
 Q_pitch: [9e6, 0]
