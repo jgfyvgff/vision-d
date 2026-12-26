@@ -195,7 +195,7 @@ aim_bullet_speed_mps: 23.5 # m/s；当前下位机弹速反馈异常，瞄准与
 fire_thresh: 0.003 # rad，规划参考误差与 TX 偏差上限
 planner_fire_feedback_alignment_enabled: true # 一键开关：true=启用 aimer 与 rx 反馈对准门控；false=跳过反馈对准（含 Shooter 兜底），保留连续 MPC 与 ph=1 续射
 planner_fire_feedback_armor_width_ratio: 0.75 # 按目标距离与装甲板半宽/半高自动缩放开火门限（0 关闭；3.3m≈0.87°, 4m≈0.73°, 6.2m≈0.47°）
-planner_fire_feedback_yaw_tolerance_deg: 0 # deg；固定上限（0=仅按距离半宽比例）
+planner_fire_feedback_yaw_tolerance_deg: 0.45 # deg；Yaw 反馈对准硬上限（3.3m ≈ 2.6 cm），与距离半宽比例取较小值；不额外收紧 Pitch
 planner_fire_feedback_pitch_tolerance_deg: 0 # deg；固定上限（0=仅按距离半高比例）
 planner_fire_stop_lead_ms: 20 # ms；拨弹盘停转提前量（配合 allow_preview_switch 时 20=psw>=5 兼顾+40~50ms出膛延迟，30=psw>=6最稳）
 planner_fire_allow_preview_switch: true # 允许换板预览前半段(tx_phase==1 且真实反馈仍对准旧板)继续开火
