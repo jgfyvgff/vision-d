@@ -169,8 +169,8 @@ yaw_update_sigma_deg: 0.0 # 0 表示保持配置的基准 yaw 方差
 tracker_max_prediction_gap: 0.15 # s，需高于 0.1 s 告警阈值；间隔超过 150 ms 才重建目标
 
 #####-----aimer参数-----#####
-yaw_offset: 0.65 # degree（哨兵静止实打正中心标定值）
-pitch_offset: 1.0 # degree（哨兵静止实打正中心标定值）
+yaw_offset: 0.9 # degree（哨兵静止实打正中心标定值）
+pitch_offset: 0.7 # degree（哨兵静止实打正中心标定值）
 barrel_z_offset_m: 0.0 # m；枪管相对云台原点的竖直高度偏置（向上为正，枪管更低填负值），自动按距离补偿 Pitch 视差
 comming_angle: 55 # degree；55+40=95° > 90°，消除四板选板死区（哨兵实测参数）
 leaving_angle: 40 # degree；小陀螺迎面板模式离去角上限（哨兵实测参数）
@@ -194,7 +194,7 @@ ballistic_gravity: 9.7833 # m/s²
 aim_bullet_speed_mps: 23.5 # m/s；哨兵实测弹速（原 22.0 多算 11 ms 飞行时间导致旋转靶偏右）
 fire_thresh: 0.003 # rad，规划参考误差与 TX 偏差上限
 planner_fire_feedback_armor_width_ratio: 0.75 # 按目标距离与装甲板半宽/半高自动缩放开火门限（0 关闭）
-planner_fire_feedback_yaw_tolerance_deg: 0 # deg；固定上限（0=仅按距离半宽比例）
+planner_fire_feedback_yaw_tolerance_deg: 0.45 # deg；Yaw 反馈对准硬上限（3.35m ≈ 2.6 cm），拦掉换板前 80 ms 云台未追到位时的偏右飞弹
 planner_fire_feedback_pitch_tolerance_deg: 0 # deg；固定上限（0=仅按距离半高比例）
 planner_fire_stop_lead_ms: 20 # ms；拨弹盘停转提前量（配合 allow_preview_switch 兼顾出膛延迟与高占空比）
 planner_fire_allow_preview_switch: true # 允许换板预览前半段(tx_phase==1 且真实反馈仍对准旧板)继续开火
@@ -211,11 +211,11 @@ planner_tx_yaw_to_pitch_ff_gain: 0.0
 planner_tx_yaw_to_pitch_ff_delay_ms: 15.0 # ms
 planner_tx_yaw_to_pitch_ff_max_deg: 0.6 # deg
 planner_switch_preview_window_steps: 6 # 预测步长为 10 ms；6 步即 60 ms 换板平滑窗口，兼顾 12 rad/s 超高速周期
-planner_tx_pitch_switch_preview_ms: 80.0 # ms；停火后距换板 <= 该窗口（或 Yaw 进入 ph=1）提前将 Pitch 切向新板高度，抵消高低靶 Pitch 环滞后
+planner_tx_pitch_switch_preview_ms: 0.0 # ms；哨兵 Pitch 环实测仅 30 ms 滞后（快于 Yaw 换板），关闭提前切 Pitch 防停火瞬间砸低枪口带出偏下飞弹
 planner_tx_max_yaw_acc_rad_s2: 150 # 实际发送角的加速度上限（按哨兵云台能力实测微调）
 planner_max_iter: 60 # TinyMPC 每帧最大迭代次数
 planner_tx_mpc_rho: 3.0 # TX MPC ADMM 惩罚参数（配 Q_yaw=2e8 实测收敛率 99.2%）
-planner_gimbal_response_delay_ms: 55 # ms；按修摩擦力后实测 TX/RX 最小 MAE 滞后 (58.5 ms) 对齐
+planner_gimbal_response_delay_ms: 70 # ms；按稳态跟板实测 TX->RX 滞后 72.0 ms 对齐（原 55 ms 导致稳态滞后 19.6 ms / -0.30°）
 planner_preview_max_advance_deg: 0 # deg，0 表示关闭换板提前过渡
 planner_preview_advance_rate_deg_s: 0 # deg/s，提前过渡的最大变化率
 max_yaw_acc: 200 # rad/s²；主 Planner yaw 约束
@@ -227,8 +227,8 @@ Q_pitch: [9e6, 0]
 R_pitch: [1]
 
 #####-----shooter参数-----#####
-first_tolerance: 1.5 # 近距离射击容差，degree
-second_tolerance: 1.5 # 远距离射击容差，degree（兜底；精细门控由 planner_fire_feedback_* 负责）
+first_tolerance: 1 # 近距离射击容差，degree
+second_tolerance: 1 # 远距离射击容差，degree（兜底；精细门控由 planner_fire_feedback_* 负责）
 judge_distance: 1 # 距离判断阈值
 max_shoot_distance: 5 # 目标水平距离超过该值(m)则禁止开火
 fire_max_rate_hz: 0 # Hz；视觉侧最大开火频率（0 表示不限频，按哨兵拨弹盘需求调整）
