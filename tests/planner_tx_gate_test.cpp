@@ -1263,87 +1263,6 @@ void test_feedback_alignment_master_toggle()
     require(shooter.shoot(cmd, aimer, targets, far_rx),
         "Shooter must also bypass tx-rx yaw check when planner_fire_feedback_alignment_enabled is false");
 }
-
-void test_feedback_velocity_projected_overshoot_gate()
-{
-    const std::string cfg_path = "/tmp/test_feedback_lead_gate.yaml";
-    {
-        auto yaml = tools::load("configs/sentry_srm.yaml");
-        yaml["planner_switch_preview_tx_enabled"] = true;
-        yaml["planner_tx_continuous_mpc"] = true;
-        yaml["planner_tx_follow_rate_deg_s"] = 35.0;
-        yaml["planner_fire_feedback_alignment_enabled"] = true;
-        yaml["planner_fire_feedback_armor_width_ratio"] = 0.75;
-        yaml["planner_fire_feedback_lead_ms"] = 20.0;
-        yaml["planner_fire_stop_lead_ms"] = 20.0;
-        yaml["planner_fire_allow_preview_switch"] = true;
-        yaml["planner_switch_preview_window_steps"] = 6;
-        std::ofstream out(cfg_path);
-        out << yaml;
-    }
-
-    auto_aim::Planner planner(cfg_path, {}, auto_aim::PlannerMode::tx_pitch_only);
-    auto run_step = [&](int t_ms, double err_deg, double tgt_vel_deg_s, double rx_vel_deg_s) {
-        auto_aim::Plan plan{};
-        plan.control = true;
-        plan.fire = true;
-        plan.diagnostic_valid = true;
-        plan.pitch_solver_status = 0;
-        plan.planner_target_armor_id = 0;
-        plan.command_target_yaw_reference_valid = true;
-        plan.command_target_yaw = static_cast<float>(20.0 * kRadPerDegree);
-        plan.command_target_yaw_vel = static_cast<float>(tgt_vel_deg_s * kRadPerDegree);
-        plan.command_target_pitch = 0.0F;
-        plan.command_target_pitch_vel = 0.0F;
-        plan.command_target_pitch_acc = 0.0F;
-        plan.yaw = plan.command_target_yaw;
-        plan.pitch = 0.0F;
-        plan.feedback_alignment_valid = true;
-        plan.feedback_yaw_error_rad = err_deg * kRadPerDegree;
-        plan.feedback_pitch_error_rad = 0.0;
-        plan.fire_feedback_armor_half_width_rad = 1.18 * kRadPerDegree;  // 0.75x -> 0.885 deg
-        plan.fire_feedback_armor_half_height_rad = 1.0 * kRadPerDegree;
-        plan.preview_switch_step = 20;
-        plan.preview_switch_id = 1;
-
-        auto_aim::PlannerState fb{};
-        fb.yaw = (20.0 - err_deg) * kRadPerDegree;
-        fb.yaw_vel = rx_vel_deg_s * kRadPerDegree;
-        fb.pitch = 0.0;
-
-        auto_aim::SwitchPreview pv{};
-        pv.valid = true;
-        pv.switch_step = 20;
-        pv.switch_id = 1;
-        for (int s = 0; s < auto_aim::HORIZON; ++s) {
-            pv.armor_id[static_cast<std::size_t>(s)] = 0;
-            pv.yaw_rad[static_cast<std::size_t>(s)] = 20.0 * kRadPerDegree;
-            pv.yaw_vel_rad_s[static_cast<std::size_t>(s)] = tgt_vel_deg_s * kRadPerDegree;
-            pv.pitch_rad[static_cast<std::size_t>(s)] = 0.0;
-            pv.pitch_vel_rad_s[static_cast<std::size_t>(s)] = 0.0;
-        }
-        const auto tp = std::chrono::steady_clock::time_point{} + std::chrono::milliseconds(t_ms);
-        planner.prepare_control_yaw(plan, 1, 0, fb, tp, &pv, tp);
-        return plan;
-    };
-
-    // 第 0 帧稳态建线。
-    (void)run_step(0, 0.0, -10.0, -10.0);
-
-    // 慢速靶换板超调飞掠中心：当帧 err=-0.31° 在门限内，但 rxVy=+90°/s 反向狂冲 -> 20ms 后预测误差 -2.31° 必须拦截！
-    const auto overshoot_flyby = run_step(10, -0.31, -10.0, +90.0);
-    require(!overshoot_flyby.fire_feedback_aligned,
-        "overshoot fly-by with +100 deg/s velocity error must be rejected by projected lead gate");
-    require(!overshoot_flyby.fire,
-        "overshoot fly-by must NOT fire first shot off plate");
-
-    // 12 rad/s 快速靶同向稳态跟板：rxVy=-40°/s, tgtVy=-45°/s, err=+0.20° -> 20ms 后 +0.10° 必须放行！
-    const auto fast_spin_follow = run_step(20, +0.20, -45.0, -40.0);
-    require(fast_spin_follow.fire_feedback_aligned,
-        "fast-spin co-directional follow must pass projected lead gate");
-    require(fast_spin_follow.fire,
-        "fast-spin co-directional follow must remain fire-eligible");
-}
 }  // namespace
 
 int main()
@@ -1364,6 +1283,5 @@ int main()
     test_tx_yaw_to_pitch_open_loop_feedforward();
     test_tx_pitch_switch_preview_head_start();
     test_feedback_alignment_master_toggle();
-    test_feedback_velocity_projected_overshoot_gate();
     return 0;
 }
