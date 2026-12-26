@@ -91,7 +91,8 @@ gimbal_command_timeout_ms: 50 # 视觉命令超时后保留角度但强制清除
 gimbal_pitch_positive_up: true # 实测 +3°=抬头（正=抬头、负=低头），与下位机串口极性一致
 gimbal_tx_include_feedforward: true # 哨兵 38 字节完整协议（ID 1/2/3/4，含速度/加速度前馈）；若改用 18 字节精简协议请设为 false
 # 串口偏移用于修正原始反馈姿态查询时刻；负值使查询时刻提前，单位 us。
-serial_send_to_image_microseconds: -3750
+# 按 174 次换板高速甩动期原始像素无模型拟合（-3750 -> -4750 us，RMS 3.76 -> 3.34 px）修正 -1.0 ms 偏晚。
+serial_send_to_image_microseconds: -4750
 #####-----tracker参数-----#####
 min_detect_count: 5
 max_temp_lost_count: 25
@@ -149,6 +150,8 @@ q_wpr: 0.0005 # rad²/s，抑制单板 PnP 噪声泄漏成 roll/pitch 倾角把�
 r_sigma_angle: 0.1 # rad
 r_sigma_px_by_length_ratio: 0.2
 r_sigma_length_by_length_ratio: 0.3
+uvl_gimbal_vel_sigma_ms: 3.0 # ms；云台高速甩动一阶同步/曝光模糊自适应降权
+uvl_gimbal_acc_tau_ms: 15.0 # ms；云台换板急加减速结构弹性二阶降权（静态云台零影响）
 single_lightbar_update_enabled: true
 uvl_independent_factor_nis_gate: 6.0 # 四维 UVL 因子卡方门限；拦住 nis=12+ 的单帧错关联灯条尖峰
 single_lightbar_length_ratio_gate: 0.2 # 相对预测灯条长度的误差比例
@@ -216,7 +219,7 @@ planner_preview_max_advance_deg: 0 # deg，0 表示关闭换板提前过渡
 planner_preview_advance_rate_deg_s: 0 # deg/s，提前过渡的最大变化率
 max_yaw_acc: 50 # rad/s²；主 Planner yaw 约束
 planner_switch_settle_tolerance_deg: 0.4 # deg；仅原版 Planner 入口的切板追赶恢复条件
-Q_yaw: [2e8, 0] # LQR 带宽 ~19 Hz，避免低通滤平高速陀螺锯齿波
+Q_yaw: [2e8, 4e4] # LQR 带宽 ~19 Hz；补齐临界阻尼速度权重 Qv=4e4 (zeta≈1.1)，消除换板前反扎(-0.25°)与顶点过冲(+0.42°)
 R_yaw: [1]
 max_pitch_acc: 50 # rad/s²
 Q_pitch: [9e6, 0]
