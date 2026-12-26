@@ -8,6 +8,7 @@
 
 #include "tasks/auto_aim/aimer.hpp"
 #include "tasks/auto_aim/planner/planner.hpp"
+#include "tasks/auto_aim/shooter.hpp"
 #include "tools/yaml.hpp"
 
 namespace
@@ -1164,6 +1165,104 @@ void test_tx_pitch_switch_preview_head_start()
     require(std::abs(fast_spin_entry_unaligned.pitch - old_pitch_rad) < 1e-4,
         "pitch must stay on current plate while settling/aligning before pre-switch stop");
 }
+
+void test_feedback_alignment_master_toggle()
+{
+    const std::string cfg_path = "/tmp/test_feedback_alignment_master_toggle.yaml";
+    {
+        auto yaml = tools::load("configs/sentry_srm.yaml");
+        yaml["planner_switch_preview_tx_enabled"] = true;
+        yaml["planner_tx_continuous_mpc"] = true;
+        yaml["planner_tx_follow_rate_deg_s"] = 35.0;
+        yaml["planner_fire_feedback_alignment_enabled"] = false;
+        yaml["planner_fire_feedback_armor_width_ratio"] = 0.75;
+        yaml["planner_fire_stop_lead_ms"] = 20.0;
+        yaml["planner_fire_allow_preview_switch"] = true;
+        yaml["planner_switch_preview_window_steps"] = 6;
+        yaml["first_tolerance"] = 1.5;
+        yaml["second_tolerance"] = 1.5;
+        yaml["auto_fire"] = true;
+        std::ofstream out(cfg_path);
+        out << yaml;
+    }
+
+    auto_aim::Planner planner(cfg_path, {}, auto_aim::PlannerMode::tx_pitch_only);
+    auto make_preview = [&](int switch_step) {
+        auto_aim::SwitchPreview pv{};
+        pv.valid = true;
+        pv.switch_step = switch_step;
+        pv.switch_id = 1;
+        for (int s = 0; s < auto_aim::HORIZON; ++s) {
+            const bool after = (switch_step >= 0 && s >= switch_step);
+            pv.armor_id[static_cast<std::size_t>(s)] = after ? 1 : 0;
+            pv.yaw_rad[static_cast<std::size_t>(s)] = (after ? 26.0 : 20.0) * kRadPerDegree;
+            pv.yaw_vel_rad_s[static_cast<std::size_t>(s)] = 0.0;
+            pv.pitch_rad[static_cast<std::size_t>(s)] = 0.0;
+            pv.pitch_vel_rad_s[static_cast<std::size_t>(s)] = 0.0;
+        }
+        return pv;
+    };
+
+    auto run_frame = [&](int t_ms, int switch_step) {
+        auto_aim::Plan plan{};
+        plan.control = true;
+        plan.fire = true;
+        plan.diagnostic_valid = true;
+        plan.pitch_solver_status = 0;
+        plan.planner_target_armor_id = 0;
+        plan.command_target_yaw_reference_valid = true;
+        plan.command_target_yaw = static_cast<float>(20.0 * kRadPerDegree);
+        plan.command_target_yaw_vel = 0.0F;
+        plan.command_target_pitch = 0.0F;
+        plan.command_target_pitch_vel = 0.0F;
+        plan.command_target_pitch_acc = 0.0F;
+        plan.yaw = plan.command_target_yaw;
+        plan.pitch = 0.0F;
+        plan.feedback_alignment_valid = true;
+        // 故意制造 5° 超大反馈偏差，验证总开关关闭后不会被反馈门控掐火。
+        plan.feedback_yaw_error_rad = 5.0 * kRadPerDegree;
+        plan.feedback_pitch_error_rad = 3.0 * kRadPerDegree;
+        plan.fire_feedback_armor_half_width_rad = 1.0 * kRadPerDegree;
+        plan.fire_feedback_armor_half_height_rad = 1.0 * kRadPerDegree;
+        plan.preview_switch_step = switch_step;
+        plan.preview_switch_id = 1;
+
+        auto_aim::PlannerState fb{};
+        // 首帧建线与目标对齐，后续帧模拟云台反馈滞后 5°（aimer 与 rx 偏差 5°，tx 仍紧跟目标）。
+        fb.yaw = (t_ms == 0 ? 20.0 : 15.0) * kRadPerDegree;
+        fb.pitch = (t_ms == 0 ? 0.0 : -3.0) * kRadPerDegree;
+        const auto pv = make_preview(switch_step);
+        const auto tp = std::chrono::steady_clock::time_point{} + std::chrono::milliseconds(t_ms);
+        planner.prepare_control_yaw(plan, 1, 0, fb, tp, &pv, tp);
+        return plan;
+    };
+
+    (void)run_frame(0, 15);
+    const auto steady_bypass = run_frame(10, 15);
+    require(steady_bypass.fire_feedback_aligned,
+        "master toggle=false must bypass feedback alignment check");
+    require(steady_bypass.fire,
+        "master toggle=false must allow firing despite 5 deg feedback error");
+
+    const auto preview_bypass = run_frame(20, 6);
+    require(preview_bypass.fire,
+        "master toggle=false must preserve ph=1 preview switch firing");
+
+    const auto pre_switch_stop = run_frame(30, 4);
+    require(!pre_switch_stop.fire,
+        "master toggle=false must still honor pre-switch stop lead");
+
+    // 同步验证 Shooter 兜底门控也受同一开关控制。
+    auto_aim::Shooter shooter(cfg_path, true);
+    auto_aim::Aimer aimer(cfg_path);
+    aimer.debug_aim_point.valid = true;
+    std::list<auto_aim::Target> targets;
+    targets.emplace_back(3.0, 0.0, 0.22, 0.0);
+    io::Command cmd{true, false, 20.0 * kRadPerDegree, 0.0};
+    const Eigen::Vector3d far_rx(15.0 * kRadPerDegree, 0.0, 0.0);
+    require(shooter.shoot(cmd, aimer, targets, far_rx),
+        "Shooter must also bypass tx-rx yaw check when planner_fire_feedback_alignment_enabled is false");
+}
 }  // namespace
 
 int main()
@@ -1183,5 +1282,6 @@ int main()
     test_barrel_z_offset_distance_adaptive_pitch();
     test_tx_yaw_to_pitch_open_loop_feedforward();
     test_tx_pitch_switch_preview_head_start();
+    test_feedback_alignment_master_toggle();
     return 0;
 }

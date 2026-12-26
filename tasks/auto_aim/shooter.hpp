@@ -27,6 +27,7 @@ private:
   double first_tolerance_;
   double second_tolerance_;
   bool auto_fire_;
+  bool feedback_alignment_enabled_ = true;
 };
 }  // namespace auto_aim
 

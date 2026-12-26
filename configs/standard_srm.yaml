@@ -193,9 +193,10 @@ ballistic_resistance: 0.025 # 1/m，水平二次阻力 dv/dt=-k·v²；0 退回�
 ballistic_gravity: 9.7833 # m/s²
 aim_bullet_speed_mps: 23.5 # m/s；当前下位机弹速反馈异常，瞄准与规划暂用配置值
 fire_thresh: 0.003 # rad，规划参考误差与 TX 偏差上限
-planner_fire_feedback_armor_width_ratio: 0 # 按目标距离与装甲板半宽/半高自动缩放开火门限（0 关闭；原 0.75）
-planner_fire_feedback_yaw_tolerance_deg: 10 # deg；放宽到上限 10° 等效关闭 Yaw 反馈对准门控，同时保留连续 MPC 与 ph=1 续射
-planner_fire_feedback_pitch_tolerance_deg: 0 # deg；0 表示不卡 Pitch 反馈对准
+planner_fire_feedback_alignment_enabled: true # 一键开关：true=启用 aimer 与 rx 反馈对准门控；false=跳过反馈对准（含 Shooter 兜底），保留连续 MPC 与 ph=1 续射
+planner_fire_feedback_armor_width_ratio: 0.75 # 按目标距离与装甲板半宽/半高自动缩放开火门限（0 关闭；3.3m≈0.87°, 4m≈0.73°, 6.2m≈0.47°）
+planner_fire_feedback_yaw_tolerance_deg: 0 # deg；固定上限（0=仅按距离半宽比例）
+planner_fire_feedback_pitch_tolerance_deg: 0 # deg；固定上限（0=仅按距离半高比例）
 planner_fire_stop_lead_ms: 20 # ms；拨弹盘停转提前量（配合 allow_preview_switch 时 20=psw>=5 兼顾+40~50ms出膛延迟，30=psw>=6最稳）
 planner_fire_allow_preview_switch: true # 允许换板预览前半段(tx_phase==1 且真实反馈仍对准旧板)继续开火
 planner_tx_follow_rate_deg_s: 35 # 普通跟踪阶段异常恢复限速；切板 MPC 不限制角速度
@@ -227,8 +228,8 @@ Q_pitch: [9e6, 0]
 R_pitch: [1]
 
 #####-----shooter参数-----#####
-first_tolerance: 10 # 近距离射击容差，degree（配合关闭反馈对准门控测试，原 1.5）
-second_tolerance: 10 # 远距离射击容差，degree（配合关闭反馈对准门控测试，原 1.5）
+first_tolerance: 1.5 # 近距离射击容差，degree
+second_tolerance: 1.5 # 远距离射击容差，degree（兜底；精细门控由 planner_fire_feedback_* 负责）
 judge_distance: 1 #距离判断阈值
 max_shoot_distance: 5 #目标水平距离超过该值(m)则禁止开火
 fire_max_rate_hz: 10 # Hz；视觉侧最大开火频率（脉冲限频），0 表示不限频

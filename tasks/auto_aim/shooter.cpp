@@ -18,6 +18,9 @@ Shooter::Shooter(
   auto_fire_ = auto_fire_override.has_value()
                  ? *auto_fire_override
                  : yaml["auto_fire"].as<bool>();
+  feedback_alignment_enabled_ =
+    yaml["planner_fire_feedback_alignment_enabled"].IsDefined()
+      ? yaml["planner_fire_feedback_alignment_enabled"].as<bool>() : true;
 }
 
 bool Shooter::shoot(
@@ -36,9 +39,11 @@ bool Shooter::shoot(
   const double tx_rx_yaw_err =
     std::abs(tools::limit_rad(gimbal_pos[0] - command.yaw));
   if (
-    cmd_step_yaw < tolerance * 2 &&  // 此时认为 command 突变不应该射击
-    tx_rx_yaw_err < tolerance &&     // 当前发送角与最新云台反馈角对准检查
-    aimer.debug_aim_point.valid) {
+    aimer.debug_aim_point.valid &&
+    (!feedback_alignment_enabled_ ||
+     (cmd_step_yaw < tolerance * 2 &&  // 此时认为 command 突变不应该射击
+      tx_rx_yaw_err < tolerance)))     // 当前发送角与最新云台反馈角对准检查
+  {
     last_command_ = command;
     return true;
   }

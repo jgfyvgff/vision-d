@@ -688,6 +688,8 @@ private:
   // 枪管轴线相对云台坐标原点的竖直偏置（m，向上为正；枪管低于原点填负值），与 Aimer 保持一致。
   double barrel_z_offset_m_ = 0.0;
   double fire_thresh_;
+  // 一键开关：是否启用 Aimer 目标角与云台反馈角对准门控（true=启用；false=跳过反馈对准，保留连续 MPC 与 ph=1 续射）。
+  bool fire_feedback_alignment_enabled_ = true;
   // 当帧无提前量目标（Aimer）与云台反馈的对准开火门限（rad；0 表示关闭）。
   double fire_feedback_yaw_tolerance_rad_ = 0.0;
   double fire_feedback_pitch_tolerance_rad_ = 0.0;

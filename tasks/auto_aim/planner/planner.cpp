@@ -580,6 +580,9 @@ Planner::Planner(
     throw std::invalid_argument("barrel_z_offset_m must be within [-0.5, 0.5] m");
   }
   fire_thresh_ = tools::read<double>(yaml, "fire_thresh");
+  fire_feedback_alignment_enabled_ =
+    yaml["planner_fire_feedback_alignment_enabled"].IsDefined()
+      ? yaml["planner_fire_feedback_alignment_enabled"].as<bool>() : true;
   auto read_optional_tolerance_rad = [&](const char * key) {
     const double deg = yaml[key].IsDefined() ? yaml[key].as<double>() : 0.0;
     if (!std::isfinite(deg) || deg < 0.0 || deg > 10.0) {
@@ -2011,17 +2014,19 @@ void Planner::prepare_control_yaw(
     plan.fire_feedback_pitch_tolerance_rad = eff_pitch_tol_rad;
 
     bool feedback_aligned = true;
-    if (eff_yaw_tol_rad > 0.0) {
-        feedback_aligned = feedback_aligned &&
-            plan.feedback_alignment_valid &&
-            std::isfinite(plan.feedback_yaw_error_rad) &&
-            std::abs(plan.feedback_yaw_error_rad) <= eff_yaw_tol_rad;
-    }
-    if (eff_pitch_tol_rad > 0.0) {
-        feedback_aligned = feedback_aligned &&
-            plan.feedback_alignment_valid &&
-            std::isfinite(plan.feedback_pitch_error_rad) &&
-            std::abs(plan.feedback_pitch_error_rad) <= eff_pitch_tol_rad;
+    if (fire_feedback_alignment_enabled_) {
+        if (eff_yaw_tol_rad > 0.0) {
+            feedback_aligned = feedback_aligned &&
+                plan.feedback_alignment_valid &&
+                std::isfinite(plan.feedback_yaw_error_rad) &&
+                std::abs(plan.feedback_yaw_error_rad) <= eff_yaw_tol_rad;
+        }
+        if (eff_pitch_tol_rad > 0.0) {
+            feedback_aligned = feedback_aligned &&
+                plan.feedback_alignment_valid &&
+                std::isfinite(plan.feedback_pitch_error_rad) &&
+                std::abs(plan.feedback_pitch_error_rad) <= eff_pitch_tol_rad;
+        }
     }
     plan.fire_feedback_aligned = feedback_aligned;
 
@@ -2042,12 +2047,14 @@ void Planner::prepare_control_yaw(
         plan.tx_timeline_phase == 0 || plan.tx_settling_exited;
     // 允许预览换板前半段续射：因云台存在响应延迟，tx_phase==1 前半段真实枪管仍稳稳指向旧板；
     // 必须同时满足目标板未切换、真实反馈在装甲板门限内、TX MPC 有限以及 Pitch 锁稳。
+    const bool feedback_gate_ready_for_mpc_fire =
+        !fire_feedback_alignment_enabled_ ||
+        (eff_yaw_tol_rad > 0.0 && plan.feedback_alignment_valid);
     const bool preview_switch_fire_allowed =
         fire_allow_preview_switch_ &&
         plan.tx_timeline_phase == 1 &&
         !plan.tx_yaw_spike_suppressed &&
-        eff_yaw_tol_rad > 0.0 &&
-        plan.feedback_alignment_valid &&
+        feedback_gate_ready_for_mpc_fire &&
         (plan.tx_execution_path == TxExecutionPath::mpc_converged ||
          plan.tx_execution_path == TxExecutionPath::mpc_unconverged_finite) &&
         plan.tx_mpc_action_finite &&
@@ -2056,8 +2063,7 @@ void Planner::prepare_control_yaw(
     const bool continuous_mpc_fire_allowed =
         tx_continuous_mpc_enabled_ &&
         !plan.tx_yaw_spike_suppressed &&
-        eff_yaw_tol_rad > 0.0 &&
-        plan.feedback_alignment_valid &&
+        feedback_gate_ready_for_mpc_fire &&
         (plan.tx_execution_path == TxExecutionPath::mpc_converged ||
          plan.tx_execution_path == TxExecutionPath::mpc_unconverged_finite) &&
         plan.tx_mpc_action_finite &&
