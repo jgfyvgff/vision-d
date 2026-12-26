@@ -169,11 +169,11 @@ yaw_update_sigma_deg: 0.0 # 0 表示保持配置的基准 yaw 方差
 tracker_max_prediction_gap: 0.15 # s，需高于 0.1 s 告警阈值；间隔超过 150 ms 才重建目标
 
 #####-----aimer参数-----#####
-yaw_offset: 0.55 # degree（哨兵静止实打正中心标定值）
+yaw_offset: 0.65 # degree（哨兵静止实打正中心标定值）
 pitch_offset: 1.0 # degree（哨兵静止实打正中心标定值）
 barrel_z_offset_m: 0.0 # m；枪管相对云台原点的竖直高度偏置（向上为正，枪管更低填负值），自动按距离补偿 Pitch 视差
-comming_angle: 78 # degree；78+15=93° > 90°，消除四板高速选板死区（调参时需保持 comming_angle + leaving_angle > 90°）
-leaving_angle: 15 # degree；小陀螺迎面板模式离去角上限，超过即提前切下一块迎面板
+comming_angle: 55 # degree；55+40=95° > 90°，消除四板选板死区（哨兵实测参数）
+leaving_angle: 40 # degree；小陀螺迎面板模式离去角上限（哨兵实测参数）
 left_yaw_offset: -1
 right_yaw_offset: -0.6
 decision_speed: 2.5 # rad/s；小陀螺（≥3 rad/s）稳稳走迎面板模式（78°/15°无死区+1.5迟滞），不再追大斜角旧板
