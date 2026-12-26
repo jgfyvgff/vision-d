@@ -169,8 +169,8 @@ yaw_update_sigma_deg: 0.0 # 0 表示保持配置的基准 yaw 方差
 tracker_max_prediction_gap: 0.15 # s，需高于 0.1 s 告警阈值；间隔超过 150 ms 才重建目标
 
 #####-----aimer参数-----#####
-yaw_offset: 0.0 # degree（重标手眼外参后归零，上车按实打落点微调）
-pitch_offset: 0.0 # degree（重标手眼外参后归零，上车按实打落点微调）
+yaw_offset: 0.55 # degree（哨兵静止实打正中心标定值）
+pitch_offset: 1.0 # degree（哨兵静止实打正中心标定值）
 barrel_z_offset_m: 0.0 # m；枪管相对云台原点的竖直高度偏置（向上为正，枪管更低填负值），自动按距离补偿 Pitch 视差
 comming_angle: 78 # degree；78+15=93° > 90°，消除四板高速选板死区（调参时需保持 comming_angle + leaving_angle > 90°）
 leaving_angle: 15 # degree；小陀螺迎面板模式离去角上限，超过即提前切下一块迎面板
@@ -191,7 +191,7 @@ aim_angular_accel_max_shift_deg: 12.0 # deg；单次角加速度前馈相位硬�
 # 沿用哨兵 40 ms 云台响应滞后，同步引入 standard3 实测验证的整段连续 TX MPC 与反馈误差开火门控。
 ballistic_resistance: 0.025 # 1/m，水平二次阻力 dv/dt=-k·v²；0 退回真空模型
 ballistic_gravity: 9.7833 # m/s²
-aim_bullet_speed_mps: 22.0 # m/s；哨兵实测弹速配置值（上车后按实测弹速更新）
+aim_bullet_speed_mps: 23.5 # m/s；哨兵实测弹速（原 22.0 多算 11 ms 飞行时间导致旋转靶偏右）
 fire_thresh: 0.003 # rad，规划参考误差与 TX 偏差上限
 planner_fire_feedback_armor_width_ratio: 0.75 # 按目标距离与装甲板半宽/半高自动缩放开火门限（0 关闭）
 planner_fire_feedback_yaw_tolerance_deg: 0 # deg；固定上限（0=仅按距离半宽比例）
@@ -215,14 +215,14 @@ planner_tx_pitch_switch_preview_ms: 80.0 # ms；停火后距换板 <= 该窗口�
 planner_tx_max_yaw_acc_rad_s2: 150 # 实际发送角的加速度上限（按哨兵云台能力实测微调）
 planner_max_iter: 60 # TinyMPC 每帧最大迭代次数
 planner_tx_mpc_rho: 3.0 # TX MPC ADMM 惩罚参数（配 Q_yaw=2e8 实测收敛率 99.2%）
-planner_gimbal_response_delay_ms: 40 # ms；按哨兵真机 wire_trace_events TX/RX 最小 MAE (40 ms) 对齐
+planner_gimbal_response_delay_ms: 55 # ms；按修摩擦力后实测 TX/RX 最小 MAE 滞后 (58.5 ms) 对齐
 planner_preview_max_advance_deg: 0 # deg，0 表示关闭换板提前过渡
 planner_preview_advance_rate_deg_s: 0 # deg/s，提前过渡的最大变化率
-max_yaw_acc: 50 # rad/s²；主 Planner yaw 约束
+max_yaw_acc: 200 # rad/s²；主 Planner yaw 约束
 planner_switch_settle_tolerance_deg: 0.4 # deg；仅原版 Planner 入口的切板追赶恢复条件
 Q_yaw: [2e8, 5e3] # LQR 带宽 ~19 Hz；兼顾 12 rad/s 摆幅保留(84.6%/57.4%门控通过)与慢速换板抑振（4e4 在 12 rad/s 过阻尼削幅至 68%）
 R_yaw: [1]
-max_pitch_acc: 50 # rad/s²
+max_pitch_acc: 200 # rad/s²
 Q_pitch: [9e6, 0]
 R_pitch: [1]
 
