@@ -91,7 +91,8 @@ gimbal_command_timeout_ms: 50 # 视觉命令超时后保留角度但强制清除
 gimbal_pitch_positive_up: true # 步兵下位机串口 pitch 为正=抬头、负=低头（哨兵默认 false 为正=低头）
 gimbal_tx_include_feedforward: false # 严格遵循 SRM 18 字节协议（body_len=16，仅发 ID 1 云台角 + ID 2 fire_flag）
 # 串口偏移用于修正原始反馈姿态查询时刻；负值使查询时刻提前，单位 us。
-serial_send_to_image_microseconds: -3950
+# 按 44 条装甲板轨迹高速甩动原始 PnP 四元数无模型扫描（-3950 -> -5600 us，纯速度段均值 +3.39 -> ~0 px，RMS 5.15 -> 3.98 px）。
+serial_send_to_image_microseconds: -5600
 #####-----tracker参数-----#####
 min_detect_count: 5
 max_temp_lost_count: 25
