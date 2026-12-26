@@ -91,8 +91,8 @@ gimbal_command_timeout_ms: 50 # 视觉命令超时后保留角度但强制清除
 gimbal_pitch_positive_up: true # 步兵下位机串口 pitch 为正=抬头、负=低头（哨兵默认 false 为正=低头）
 gimbal_tx_include_feedforward: false # 严格遵循 SRM 18 字节协议（body_len=16，仅发 ID 1 云台角 + ID 2 fire_flag）
 # 串口偏移用于修正原始反馈姿态查询时刻；负值使查询时刻提前，单位 us。
-# 按 62 次换板高速甩动期原始像素无模型拟合（-3950 -> -7700 us，RMS 5.62 -> 2.70 px）修正 -3.75 ms 偏晚。
-serial_send_to_image_microseconds: -7700
+# 按两轮真机闭环夹逼：-3950 us 斜率 -0.0506、-7700 us 斜率 +0.0576，精确过零点为 -5700 us。
+serial_send_to_image_microseconds: -5700
 #####-----tracker参数-----#####
 min_detect_count: 5
 max_temp_lost_count: 25
@@ -211,7 +211,7 @@ planner_tx_yaw_to_pitch_ff_gain: 0.0
 planner_tx_yaw_to_pitch_ff_delay_ms: 15.0 # ms
 planner_tx_yaw_to_pitch_ff_max_deg: 0.6 # deg
 planner_switch_preview_window_steps: 6 # 预测步长为 10 ms；6 步即 60 ms 换板平滑窗口，兼顾 12 rad/s 超高速周期
-planner_tx_pitch_switch_preview_ms: 80.0 # ms；停火后距换板 <= 该窗口（或 Yaw 进入 ph=1）提前将 Pitch 切向新板高度，抵消高低靶 Pitch 环滞后
+planner_tx_pitch_switch_preview_ms: 100.0 # ms；停火后距换板 <= 该窗口（或 Yaw 进入 ph=1）提前将 Pitch 切向新板高度，抵消步兵 Pitch 环 ~110 ms 滞后
 planner_tx_max_yaw_acc_rad_s2: 150 # 实际发送角的加速度上限（实机阶跃实测能力约 200 rad/s²）
 planner_max_iter: 60 # TinyMPC 每帧最大迭代次数
 planner_tx_mpc_rho: 3.0 # TX MPC ADMM 惩罚参数（配 Q_yaw=2e8 实测收敛率 99.2%；>=10 会触发对偶残差不收敛）
