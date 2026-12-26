@@ -695,6 +695,8 @@ private:
   double fire_feedback_pitch_tolerance_rad_ = 0.0;
   // 按装甲板半宽/半高比例自动计算门限（0 表示关闭；同时设固定角度时取更严者）。
   double fire_feedback_armor_width_ratio_ = 0.0;
+  // 反馈对准速度前推时长（ms；0 表示仅检查当帧静态角误差），拦住换板超调高速掠过中心时的第 1 发飞弹。
+  double fire_feedback_lead_ms_ = 0.0;
   // 拨弹盘停转提前量（ms）：在进入换板过渡窗口前再额外提前关火，0 表示关闭。
   double fire_stop_lead_ms_ = 0.0;
   // 允许在换板预览前半段（tx_phase==1、目标仍为旧板且真实反馈对准）继续开火，

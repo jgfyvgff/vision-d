@@ -603,6 +603,15 @@ Planner::Planner(
     throw std::invalid_argument(
       "planner_fire_feedback_armor_width_ratio must be in [0, 1.5]");
   }
+  fire_feedback_lead_ms_ =
+    yaml["planner_fire_feedback_lead_ms"].IsDefined()
+      ? yaml["planner_fire_feedback_lead_ms"].as<double>() : 0.0;
+  if (!std::isfinite(fire_feedback_lead_ms_) ||
+      fire_feedback_lead_ms_ < 0.0 ||
+      fire_feedback_lead_ms_ > 80.0) {
+    throw std::invalid_argument(
+      "planner_fire_feedback_lead_ms must be finite and in [0, 80]");
+  }
   fire_stop_lead_ms_ = yaml["planner_fire_stop_lead_ms"].IsDefined()
     ? yaml["planner_fire_stop_lead_ms"].as<double>() : 0.0;
   if (!std::isfinite(fire_stop_lead_ms_) ||
@@ -2020,6 +2029,19 @@ void Planner::prepare_control_yaw(
                 plan.feedback_alignment_valid &&
                 std::isfinite(plan.feedback_yaw_error_rad) &&
                 std::abs(plan.feedback_yaw_error_rad) <= eff_yaw_tol_rad;
+            if (feedback_aligned && fire_feedback_lead_ms_ > 0.0 &&
+                std::isfinite(plan.command_target_yaw_vel) &&
+                std::isfinite(feedback.yaw_vel)) {
+                // 前推校验出膛时刻反馈误差：拦住换板超调高速掠过中心（|rxVy - tgtVy| 很大）时的第 1 发飞弹，
+                // 同向稳态跟板（含 12 rad/s 高速陀螺）因速度差小不受影响。
+                const double projected_yaw_err =
+                    plan.feedback_yaw_error_rad +
+                    (static_cast<double>(plan.command_target_yaw_vel) - feedback.yaw_vel) *
+                        (fire_feedback_lead_ms_ * 1e-3);
+                feedback_aligned =
+                    std::isfinite(projected_yaw_err) &&
+                    std::abs(projected_yaw_err) <= eff_yaw_tol_rad;
+            }
         }
         if (eff_pitch_tol_rad > 0.0) {
             feedback_aligned = feedback_aligned &&
