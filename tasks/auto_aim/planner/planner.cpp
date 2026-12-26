@@ -2083,12 +2083,20 @@ void Planner::prepare_control_yaw(
          continuous_mpc_fire_allowed);
 
     // 换板 Pitch 提前起跑（放在 plan.fire 判定之后）：
-    // 1. 仅在已经停火 (!plan.fire) 时生效，绝不在旧板续射期间把枪口提前抬/压偏；
-    // 2. 距换板 <= tx_pitch_switch_preview_ms_（或 Yaw 已进入 ph==1 换板预览）时，
+    // 1. 仅在已经停火 (!plan.fire) 且确实处于“离开当前板”阶段时生效：
+    //    - plan.tx_timeline_phase == 1（Yaw 已进入换板预览过渡），或
+    //    - plan.tx_timeline_phase == 0 && !plan.fire_pre_switch_clear（板尾提前停火门控已触发）；
+    //    绝不在刚落地新板的 ph==2 落稳期或板中未对准时抢跳下下块板（避免 12 rad/s 每板 130 ms 时
+    //    刚切上新板就在 psw=8~9 处把 txP 反向甩回下下块板形成尖刺）；
+    // 2. 满足上述条件且距换板 <= tx_pitch_switch_preview_ms_（或 ph==1）时，
     //    直接将下发 plan.pitch 提前切向新板在换板时刻的目标高度，为较慢的 Pitch 环抢出响应时间；
     // 3. 不修改 plan.feedback_pitch_error_rad，保持反馈误差与开火门控口径纯净。
     plan.tx_pitch_preview_active = false;
+    const bool leaving_current_plate_for_pitch =
+        plan.tx_timeline_phase == 1 ||
+        (plan.tx_timeline_phase == 0 && !plan.fire_pre_switch_clear);
     if (tx_pitch_switch_preview_ms_ > 0.0 && !plan.fire &&
+        leaving_current_plate_for_pitch &&
         switch_preview != nullptr && switch_preview->valid &&
         switch_preview->switch_step >= 1 && switch_preview->switch_step < HORIZON) {
         const double elapsed_ms =

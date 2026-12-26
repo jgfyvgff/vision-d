@@ -1151,13 +1151,18 @@ void test_tx_pitch_switch_preview_head_start()
     require(std::abs(pre_switch_stopped.feedback_pitch_error_rad) < 1e-6,
         "pitch preview must not corrupt feedback_pitch_error_rad");
 
-    // 换板在 70 ms 处且当前未对准停火（fire == false）-> 同样提前起跑 Pitch。
-    const auto unaligned_near = run_frame(40, 7, false);
-    require(!unaligned_near.fire, "unaligned feedback must keep fire off");
-    require(unaligned_near.tx_pitch_preview_active,
-        "stopped frame within 80ms window must activate pitch head start");
-    require(std::abs(unaligned_near.pitch - new_pitch_rad) < 1e-4,
-        "unaligned stopped frame within 80ms must command new plate pitch");
+    // 回归校验（12 rad/s 高速陀螺）：换板在 70~90 ms 处、尚未进入板尾停火窗口（fire_pre_switch_clear == true）
+    // 仅因当前板反馈尚未完全对准或处于刚落地 ph==2 落稳期而停火时，绝不能把 txP 反向抢跳到下下块板。
+    planner.reset_tx_yaw();
+    (void)run_frame(50, 9, false);
+    const auto fast_spin_entry_unaligned = run_frame(60, 8, false);
+    require(!fast_spin_entry_unaligned.fire, "unaligned feedback must keep fire off");
+    require(fast_spin_entry_unaligned.fire_pre_switch_clear,
+        "switch at 80ms must still be before pre-switch stop window");
+    require(!fast_spin_entry_unaligned.tx_pitch_preview_active,
+        "pitch preview must NOT hijack txP on fast-spin entry before pre-switch stop");
+    require(std::abs(fast_spin_entry_unaligned.pitch - old_pitch_rad) < 1e-4,
+        "pitch must stay on current plate while settling/aligning before pre-switch stop");
 }
 }  // namespace
 
