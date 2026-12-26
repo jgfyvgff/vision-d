@@ -736,8 +736,8 @@ bool Target::update_uvl_bars(
     const double sigma_length = uvl_sigma_length_by_length_ratio_ * pixel_length;
     const double base_var_u = sigma_px * sigma_px / 2.0;
     const double base_var_v = sigma_px * sigma_px / 2.0 * uvl_vertical_r_scale_;
-    // 云台切板猛加减速/高速甩动瞬间叠加弹性扭振与同步滞后方差，上限 25x（静态云台下增量为 0）。
-    constexpr double kMaxMotionExtraVarMultiple = 24.0;
+    // 云台切板猛加减速/高速甩动瞬间叠加弹性扭振与同步滞后方差，上限 150x（静态/匀速云台下增量为 0）。
+    constexpr double kMaxMotionExtraVarMultiple = 150.0;
     const double motion_var_u = std::min(
       extra_sigma_u_px * extra_sigma_u_px, kMaxMotionExtraVarMultiple * base_var_u);
     const double motion_var_v = std::min(

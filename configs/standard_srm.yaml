@@ -151,7 +151,7 @@ r_sigma_angle: 0.1 # rad
 r_sigma_px_by_length_ratio: 0.2
 r_sigma_length_by_length_ratio: 0.3
 uvl_gimbal_vel_sigma_ms: 3.0 # ms；云台高速甩动一阶同步/曝光模糊自适应降权
-uvl_gimbal_acc_tau_ms: 15.0 # ms；云台换板急加减速结构弹性二阶降权（静态云台零影响）
+uvl_gimbal_acc_tau_ms: 25.0 # ms；云台换板急加减速结构弹性二阶降权（压制 ±5500°/s² 急刹 +12 px 扭振渗入 vy；静态云台零影响）
 single_lightbar_update_enabled: true
 uvl_independent_factor_nis_gate: 6.0 # 四维 UVL 因子卡方门限；拦住 nis=12+ 的单帧错关联灯条尖峰
 single_lightbar_length_ratio_gate: 0.2 # 相对预测灯条长度的误差比例
@@ -180,7 +180,7 @@ decision_speed: 2.5 # rad/s；小陀螺（≥3 rad/s）稳稳走迎面板模式�
 aim_lateral_velocity_tau_ms: 25 # ms；仅平滑瞄准预测的横向速度，0 为关闭
 aim_lateral_accel_ff_gain: 1.0 # 折返切向加速度前馈增益（0 关闭）；按 ½·a·t_fly² 补偿
 aim_lateral_accel_tau_ms: 80.0 # ms；切向加速度 EMA 平滑时间常数
-aim_lateral_accel_deadband_mps2: 0.3 # m/s²；低于该加速度不触发前馈，防巡航抖动
+aim_lateral_accel_deadband_mps2: 1.5 # m/s²；高于残余 vy 噪底并保留真实 4~6 m/s² 急刹折返前馈，防下降追踪段假突刺
 aim_lateral_accel_max_shift_m: 0.04 # m；单次前馈位移硬限幅（±4 cm）
 aim_angular_accel_ff_gain: 1.0 # 小陀螺变速角加速度前馈增益（0 关闭）；按 ½·α·t_fly² 补偿
 aim_angular_accel_tau_ms: 80.0 # ms；角加速度 EMA 平滑时间常数
