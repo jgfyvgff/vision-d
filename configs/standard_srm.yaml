@@ -172,8 +172,8 @@ tracker_max_prediction_gap: 0.15 # s，需高于 0.1 s 告警阈值；间隔超�
 yaw_offset: 0.2 # degree
 pitch_offset: -0.2 # degree
 barrel_z_offset_m: 0.0 # m；枪管相对云台原点的竖直高度偏置（向上为正，枪管更低填负值），自动按距离补偿 Pitch 视差
-comming_angle: 78 # degree；78+15=93° > 90°，消除四板高速选板死区（调参时需保持 comming_angle + leaving_angle > 90°）
-leaving_angle: 15 # degree；小陀螺迎面板模式离去角上限，超过即提前切下一块迎面板
+comming_angle: 50 # degree；78+15=93° > 90°，消除四板高速选板死区（调参时需保持 comming_angle + leaving_angle > 90°）
+leaving_angle: 43 # degree；小陀螺迎面板模式离去角上限，超过即提前切下一块迎面板
 left_yaw_offset: -1
 right_yaw_offset: -0.6
 decision_speed: 2.5 # rad/s；小陀螺（≥3 rad/s）稳稳走迎面板模式（78°/15°无死区+1.5迟滞），不再追大斜角旧板
@@ -232,7 +232,7 @@ first_tolerance: 1.5 # 近距离射击容差，degree
 second_tolerance: 1.5 # 远距离射击容差，degree（兜底；精细门控由 planner_fire_feedback_* 负责）
 judge_distance: 1 #距离判断阈值
 max_shoot_distance: 5 #目标水平距离超过该值(m)则禁止开火
-fire_max_rate_hz: 10 # Hz；视觉侧最大开火频率（脉冲限频），0 表示不限频
+fire_max_rate_hz: 0 # Hz；视觉侧最大开火频率（脉冲限频），0 表示不限频
 fire_pulse_duration_ms: 35 # ms；单次开火脉冲拉高时长（按拨弹盘启停延迟微调，通常 20~50 ms）
 auto_fire: false # 兼容其他旧入口；两个哨兵入口使用命令行 --enable-fire
 
