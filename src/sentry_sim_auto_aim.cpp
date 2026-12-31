@@ -556,13 +556,22 @@ int run(int argc, char * argv[])
               frame_bgr, frame_seq, armors_snapshot, targets_snapshot,
               solver_snapshot, aim_point_snapshot, aimer_called_snapshot,
               tracker_state_snapshot, cmd_snapshot);
-            if (roi_snapshot) {
-              cv::rectangle(debug_image, *roi_snapshot, cv::Scalar(255, 220, 0), 1, cv::LINE_AA);
+            if (roi_snapshot && frame_bgr.cols > 0 && frame_bgr.rows > 0) {
+              const double sx =
+                static_cast<double>(debug_image.cols) / static_cast<double>(frame_bgr.cols);
+              const double sy =
+                static_cast<double>(debug_image.rows) / static_cast<double>(frame_bgr.rows);
+              const cv::Rect scaled_roi(
+                static_cast<int>(std::lround(roi_snapshot->x * sx)),
+                static_cast<int>(std::lround(roi_snapshot->y * sy)),
+                static_cast<int>(std::lround(roi_snapshot->width * sx)),
+                static_cast<int>(std::lround(roi_snapshot->height * sy)));
+              cv::rectangle(debug_image, scaled_roi, cv::Scalar(255, 220, 0), 1, cv::LINE_AA);
               cv::putText(
                 debug_image,
                 fmt::format("ROI {}x{}", roi_snapshot->width, roi_snapshot->height),
-                cv::Point(roi_snapshot->x + 6, std::max(18, roi_snapshot->y + 18)),
-                cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 220, 0), 1, cv::LINE_AA);
+                cv::Point(scaled_roi.x + 6, std::max(18, scaled_roi.y + 18)),
+                cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(255, 220, 0), 1, cv::LINE_AA);
             }
             sentry::TrackingFrame hud_tracking;
             hud_tracking.tracker_state = tracker_state_snapshot;
