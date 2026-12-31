@@ -18,33 +18,48 @@ constexpr double BIG_ARMOR_WIDTH = 230e-3;    // m
 constexpr double SMALL_ARMOR_WIDTH = 135e-3;  // m
 
 Solver::Solver(const std::string & config_path)
-: R_gimbal2world_(Eigen::Matrix3d::Identity()), lightbar_length_(DEFAULT_LIGHTBAR_LENGTH)
+: R_gimbal2world_(Eigen::Matrix3d::Identity()),
+  lightbar_length_(DEFAULT_LIGHTBAR_LENGTH),
+  small_armor_width_(SMALL_ARMOR_WIDTH),
+  big_armor_width_(BIG_ARMOR_WIDTH)
 {
   auto yaml = YAML::LoadFile(config_path);
 
   if (yaml["pnp_lightbar_length"].IsDefined()) {
     lightbar_length_ = yaml["pnp_lightbar_length"].as<double>();
   }
+  if (yaml["pnp_small_armor_width"].IsDefined()) {
+    small_armor_width_ = yaml["pnp_small_armor_width"].as<double>();
+  }
+  if (yaml["pnp_big_armor_width"].IsDefined()) {
+    big_armor_width_ = yaml["pnp_big_armor_width"].as<double>();
+  }
   if (
     !std::isfinite(lightbar_length_) || lightbar_length_ < 0.02 ||
-    lightbar_length_ > 0.10)
+    lightbar_length_ > 0.15)
   {
     throw std::runtime_error("Invalid pnp_lightbar_length configuration");
   }
+  if (
+    !std::isfinite(small_armor_width_) || small_armor_width_ < 0.05 ||
+    small_armor_width_ > 0.35 || !std::isfinite(big_armor_width_) ||
+    big_armor_width_ < 0.05 || big_armor_width_ > 0.35)
+  {
+    throw std::runtime_error("Invalid pnp armor width configuration");
+  }
 
-  // 物点顺序必须与检测器输出的四个角点顺序一致；这里只参数化灯条长度，
-  // 不改变装甲板宽度和点序，避免不同配置产生难以追踪的 PnP 分支差异。
+  // 物点顺序必须与检测器输出的四个角点顺序一致（TL, TR, BR, BL）。
   big_armor_points_ = {
-    {0, BIG_ARMOR_WIDTH / 2, static_cast<float>(lightbar_length_ / 2)},
-    {0, -BIG_ARMOR_WIDTH / 2, static_cast<float>(lightbar_length_ / 2)},
-    {0, -BIG_ARMOR_WIDTH / 2, static_cast<float>(-lightbar_length_ / 2)},
-    {0, BIG_ARMOR_WIDTH / 2, static_cast<float>(-lightbar_length_ / 2)}};
+    {0, static_cast<float>(big_armor_width_ / 2), static_cast<float>(lightbar_length_ / 2)},
+    {0, static_cast<float>(-big_armor_width_ / 2), static_cast<float>(lightbar_length_ / 2)},
+    {0, static_cast<float>(-big_armor_width_ / 2), static_cast<float>(-lightbar_length_ / 2)},
+    {0, static_cast<float>(big_armor_width_ / 2), static_cast<float>(-lightbar_length_ / 2)}};
 
   small_armor_points_ = {
-    {0, SMALL_ARMOR_WIDTH / 2, static_cast<float>(lightbar_length_ / 2)},
-    {0, -SMALL_ARMOR_WIDTH / 2, static_cast<float>(lightbar_length_ / 2)},
-    {0, -SMALL_ARMOR_WIDTH / 2, static_cast<float>(-lightbar_length_ / 2)},
-    {0, SMALL_ARMOR_WIDTH / 2, static_cast<float>(-lightbar_length_ / 2)}};
+    {0, static_cast<float>(small_armor_width_ / 2), static_cast<float>(lightbar_length_ / 2)},
+    {0, static_cast<float>(-small_armor_width_ / 2), static_cast<float>(lightbar_length_ / 2)},
+    {0, static_cast<float>(-small_armor_width_ / 2), static_cast<float>(-lightbar_length_ / 2)},
+    {0, static_cast<float>(small_armor_width_ / 2), static_cast<float>(-lightbar_length_ / 2)}};
 
   for (std::size_t i = 0; i < 4; ++i) {
     big_armor_points_eigen_[i] = Eigen::Vector3d(

@@ -85,6 +85,12 @@ add_test(NAME talos_sim_bridge_test
     COMMAND talos_sim_bridge_test "${CMAKE_CURRENT_SOURCE_DIR}/configs/sim_daedalus.yaml")
 set_tests_properties(talos_sim_bridge_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
+add_executable(rm2027_edge_fitter_test tests/rm2027_edge_fitter_test.cpp)
+target_link_libraries(rm2027_edge_fitter_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim_core tools)
+add_test(NAME rm2027_edge_fitter_test
+    COMMAND rm2027_edge_fitter_test "${CMAKE_CURRENT_SOURCE_DIR}/configs/sim_daedalus_rm2027.yaml")
+set_tests_properties(rm2027_edge_fitter_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
 add_executable(planner_tx_jsonl_replay tools/planner_tx_jsonl_replay.cpp)
 target_link_libraries(planner_tx_jsonl_replay ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim_core tools nlohmann_json::nlohmann_json)
 
@@ -97,6 +103,9 @@ add_executable(detector_lightbar_test tests/detector_lightbar_test.cpp)
 target_link_libraries(detector_lightbar_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim auto_aim_core tools)
 add_test(NAME detector_lightbar_test COMMAND detector_lightbar_test)
 set_tests_properties(detector_lightbar_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_executable(rm2027_pose_e2e_test tests/rm2027_pose_e2e_test.cpp)
+target_link_libraries(rm2027_pose_e2e_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim auto_aim_core tools)
 
 ####################src###################
 add_executable(standard src/standard.cpp)

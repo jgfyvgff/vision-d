@@ -1712,10 +1712,26 @@ bool Tracker::update_target(
     association_gate_passed_filter_;
   for (std::size_t index = 0; index < candidates.size(); ++index) {
     auto & debug = candidates[index].debug;
-    debug.image_corner_rms_limit_passed = association_image_corner_rms_max_px_ <= 0.0 ||
+    double effective_corner_rms_max_px = association_image_corner_rms_max_px_;
+    if (association_image_corner_rms_max_px_ > 0.0 && target_.name == ArmorName::outpost &&
+        (debug.model_id == 1 || debug.model_id == 2)) {
+      // 前哨站三块板存在 ±0.10~0.20m 阶梯高度差；在 id=1/2 首次转入、对应高度方差尚未收敛前，
+      // 将先验垂直不确定度 3σ_z 投影到像素平面并按正交和放宽图像门限，收敛后自动收回至原门限。
+      const Eigen::Index z_col = (debug.model_id == 1) ? 9 : 10;
+      const auto & P = target_.ekf().P;
+      if (z_col < P.rows() && z_col < P.cols()) {
+        const double sigma_z_m = std::sqrt(std::max(0.0, P(z_col, z_col)));
+        const double dist_m = std::max(0.5, debug.predicted_distance);
+        const double fy = (solver_.fy() > 1.0) ? solver_.fy() : 1300.0;
+        const double vertical_prior_px = 3.0 * sigma_z_m * fy / dist_m;
+        effective_corner_rms_max_px =
+          std::hypot(association_image_corner_rms_max_px_, vertical_prior_px);
+      }
+    }
+    debug.image_corner_rms_limit_passed = effective_corner_rms_max_px <= 0.0 ||
       (debug.image_geometry_valid && std::isfinite(debug.image_corner_error_px) &&
        debug.image_corner_error_px >= 0.0 &&
-       debug.image_corner_error_px <= association_image_corner_rms_max_px_);
+       debug.image_corner_error_px <= effective_corner_rms_max_px);
     debug.physical_feasible_filter_passed =
       !association_physical_feasible_gate_ || debug.physical_feasible;
     debug.gate_passed_filter_passed =
@@ -1728,7 +1744,7 @@ bool Tracker::update_target(
       debug.image_corner_error_px, debug.physical_feasible, debug.gate_passed};
     if (!association_experiment_filter_enabled ||
         association_assignment_edge_eligible(
-          edge, association_image_corner_rms_max_px_,
+          edge, effective_corner_rms_max_px,
           association_physical_feasible_gate_, association_gate_passed_filter_)) {
       assignment_edges.push_back(edge);
     }

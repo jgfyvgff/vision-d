@@ -303,7 +303,7 @@ int run(int argc, char * argv[])
       video_recorder->submit(frame.bgr);
     }
 
-    if (frame.auto_aim_enabled && !prev_auto_aim_enabled) {
+    if (!frame.auto_aim_enabled || !prev_auto_aim_enabled) {
       aim_core.reset_tx_yaw();
     }
     prev_auto_aim_enabled = frame.auto_aim_enabled;

@@ -5,6 +5,8 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include "yolos/rm2027_detector.hpp"
+#include "yolos/rm2027_pose.hpp"
 #include "yolos/yolo11.hpp"
 #include "yolos/yolov5.hpp"
 #include "yolos/yolov8.hpp"
@@ -27,6 +29,14 @@ YOLO::YOLO(
 
   else if (yolo_name == "yolov5") {
     yolo_ = std::make_unique<YOLOV5>(config_path, debug);
+  }
+
+  else if (yolo_name == "rm2027") {
+    yolo_ = std::make_unique<RM2027Detector>(config_path, debug);
+  }
+
+  else if (yolo_name == "rm2027_pose") {
+    yolo_ = std::make_unique<RM2027PoseDetector>(config_path, debug, performance_mode);
   }
 
   else {

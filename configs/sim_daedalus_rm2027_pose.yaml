@@ -1,0 +1,199 @@
+# Daedalus (bevy_robomaster_simulator) RMUC 2027 YOLOv8n-pose + 4边亚像素精修配置
+# 架构：12类 YOLOv8n-pose (416x416, OpenVINO) 输出类别 + 4虚拟角点先验 -> rm2027_edge_fitter Tier 1/2/3 精修。
+enemy_color: "blue"
+
+#####-----RM2027 YOLOv8n-pose + 4边精修-----#####
+yolo_name: rm2027_pose
+rm2027_pose_model_path: assets/rm2027_yolov8n_pose_640.xml
+rm2027_pose_input_size: 640
+rm2027_pose_score_threshold: 0.45
+rm2027_pose_nms_threshold: 0.40
+rm2027_pose_refine_edges: true
+device: CPU
+infer_workers: 1
+infer_mode: latency
+min_confidence: 0.45
+use_traditional: false
+
+# 兼容字段
+classify_model: assets/tiny_resnet.onnx
+yolo11_model_path: assets/yolo11.xml
+yolov8_model_path: assets/yolov8.xml
+yolov5_model_path: assets/yolov5.xml
+classifier_gamma: 0.5
+
+#####-----ROI-----#####
+roi:
+  x: 420
+  y: 50
+  width: 600
+  height: 600
+use_roi: false
+
+#####-----传统方法参数（占位兼容）-----#####
+threshold: 150
+max_angle_error: 45
+min_lightbar_ratio: 1.5
+max_lightbar_ratio: 20
+min_lightbar_length: 8
+min_armor_ratio: 1
+max_armor_ratio: 5
+max_side_ratio: 1.5
+max_rectangular_error: 25
+
+#####-----tracker参数-----#####
+min_detect_count: 5
+max_temp_lost_count: 25
+outpost_max_temp_lost_count: 75
+candidate_target_separation_m: 0.65
+
+balance_radius: 0.2
+outpost_radius: 0.2765
+base_radius: 0.3205
+standard_radius: 0.22
+balance_initial_covariance_diagonal: [1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1, 0.25, 0.25]
+outpost_initial_covariance_diagonal: [1, 1e-6, 1, 1e-6, 1, 1e-6, 0.4, 100, 1e-4, 0.04, 0.04, 1e-4, 1e-4]
+base_initial_covariance_diagonal: [1, 64, 1, 64, 1, 64, 0.4, 100, 1e-4, 0, 0, 0.25, 0.25]
+standard_initial_position_variance: 1.0
+standard_initial_velocity_variance: 64.0
+standard_initial_vertical_velocity_variance: 0.25
+standard_initial_center_yaw_variance: 0.4
+standard_initial_tilt_variance: 0.01
+standard_upright_bootstrap_enabled: true
+standard_initial_angular_velocity_variance: 100.0
+standard_radius_variance: 0.0004
+standard_radius_delta_variance: 0.000001
+standard_height_delta_variance: 0.0025
+standard_geometry_constraint: false
+standard_radius_delta_constraint: true
+standard_joint_bootstrap_enabled: true
+standard_joint_bootstrap_corner_rms_max_px: 50.0
+association_image_corner_rms_max_px: 50.0
+standard_capture_bootstrap_updates: 0
+standard_translation_acceleration_variance: 100.0
+standard_angular_acceleration_variance: 400.0
+balance_translation_acceleration_variance: 100.0
+balance_angular_acceleration_variance: 400.0
+outpost_translation_acceleration_variance: 1e-6
+outpost_angular_acceleration_variance: 0.1
+base_translation_acceleration_variance: 100.0
+base_angular_acceleration_variance: 400.0
+tracker_observation_model: uvl
+yaw_optimization_enabled: false
+esekf_iter_num: 5
+qxyz_common: [30.0, 30.0, 0.05]
+qyaw_common: 30.0
+qxyz_output: [1e-6, 1e-6, 1e-6]
+qyaw_output: 0.01
+q_r: 0.0000001
+q_h: 0.0000001
+q_wpr: 0.0005
+r_sigma_angle: 0.1
+r_sigma_px_by_length_ratio: 0.2
+r_sigma_length_by_length_ratio: 0.3
+uvl_vertical_r_scale: 4.0
+uvl_vertical_robust_threshold_sigma: 1.5
+uvl_maneuver_ignore_vertical: true
+single_lightbar_update_enabled: true
+uvl_independent_factor_nis_gate: 13.28
+single_lightbar_length_ratio_gate: 0.2
+single_lightbar_angle_gate_rad: 0.2
+single_lightbar_position_ratio_gate: 5.0
+measurement_bearing_variance: 0.004
+measurement_elevation_variance: 0.004
+measurement_distance_variance_slope: 1.0
+measurement_distance_variance_offset: 1.0
+measurement_armor_yaw_variance_slope: 0.005
+measurement_armor_yaw_variance_offset: 0.09
+measurement_armor_tilt_variance: 0.09
+distance_update_r_scale: 1.0
+yaw_update_sigma_deg: 0.0
+tracker_max_prediction_gap: 0.15
+
+#####-----aimer参数-----#####
+yaw_offset: 0.0
+pitch_offset: 0.0
+comming_angle: 78
+leaving_angle: 15
+left_yaw_offset: 0.0
+right_yaw_offset: 0.0
+decision_speed: 2.5
+aim_lateral_velocity_tau_ms: 25
+aim_lateral_accel_ff_gain: 1.0
+aim_lateral_accel_tau_ms: 80.0
+aim_lateral_accel_deadband_mps2: 0.3
+aim_lateral_accel_max_shift_m: 0.04
+aim_angular_accel_ff_gain: 1.0
+aim_angular_accel_tau_ms: 80.0
+aim_angular_accel_deadband_rad_s2: 2.5
+aim_angular_accel_max_shift_deg: 12.0
+
+#####-----Planner参数-----#####
+ballistic_resistance: 0.0
+ballistic_gravity: 9.81
+aim_bullet_speed_mps: 25.0
+fire_thresh: 0.003
+planner_fire_feedback_armor_width_ratio: 0.75
+planner_fire_feedback_yaw_tolerance_deg: 0
+planner_fire_feedback_pitch_tolerance_deg: 0
+planner_fire_stop_lead_ms: 0
+planner_fire_allow_preview_switch: true
+planner_tx_follow_rate_deg_s: 35
+planner_tx_pitch_tau_ms: 40.0
+planner_tx_pitch_max_rate_deg_s: 45.0
+planner_switch_preview_tx_enabled: true
+planner_tx_continuous_mpc: true
+planner_tx_yaw_velocity_ff_scale: 1.0
+planner_tx_pitch_velocity_ff_scale: 1.0
+planner_tx_yaw_acceleration_ff_scale: 0.2
+planner_tx_pitch_acceleration_ff_scale: 0.2
+planner_switch_preview_window_steps: 6
+planner_tx_max_yaw_acc_rad_s2: 200
+planner_max_iter: 60
+planner_tx_mpc_rho: 3.0
+planner_gimbal_response_delay_ms: 60
+planner_preview_max_advance_deg: 0
+planner_preview_advance_rate_deg_s: 0
+max_yaw_acc: 200
+planner_switch_settle_tolerance_deg: 0.4
+Q_yaw: [3e8, 0]
+R_yaw: [1]
+max_pitch_acc: 100
+Q_pitch: [9e6, 0]
+R_pitch: [1]
+
+#####-----shooter参数-----#####
+first_tolerance: 5
+second_tolerance: 2
+judge_distance: 3
+max_shoot_distance: 8
+auto_fire: true
+
+#####-----Daedalus 仿真相机内参与 RM2027 物理几何-----#####
+R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+camera_matrix: [1303.6753236814713, 0, 720.0, 0, 1303.6753236814713, 540.0, 0, 0, 1]
+distort_coeffs: [0, 0, 0, 0, 0]
+
+pnp_small_armor_width: 0.106
+pnp_big_armor_width: 0.106
+pnp_lightbar_length: 0.091
+pnp_physical_branch_selection_enabled: true
+pnp_reprojection_max_px: 2.0
+pnp_gravity_sigma_deg: 15.0
+pnp_gravity_weight: 1.0
+pnp_rotation_sigma_deg: 20.0
+pnp_branch_hysteresis_cost: 0.05
+
+R_camera2gimbal: [0, 0, 1, -1, 0, 0, 0, -1, 0]
+t_camera2gimbal: [0.08107, 0.00019, 0.05715]
+
+runtime:
+  sentry_sim_auto_aim:
+    enable_tx: true
+    enable_fire: true
+    show: true
+    debug_udp: false
+    debug_jsonl_path: ""
+    record_video_path: ""
+    bullet_speed_mps: 25.0
+    use_aimer_direct: false

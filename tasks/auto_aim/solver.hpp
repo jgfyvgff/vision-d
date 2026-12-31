@@ -113,8 +113,11 @@ private:
   Eigen::Vector3d t_gimbal2camera_;
   Eigen::Matrix3d R_gimbal2world_;
   Eigen::Matrix3d R_world2camera_;
-  // PnP 角点对应的灯条有效长度，单位为 m；由配置决定，避免仿真尺寸污染实车默认值。
+  // PnP 角点对应的装甲板宽高（灯条有效长度与间距），单位为 m；
+  // 默认兼容旧版大小装甲板，配置中可覆盖为 RMUC 2027 统一外框灯环中心距（0.106 x 0.091 m）。
   double lightbar_length_;
+  double small_armor_width_;
+  double big_armor_width_;
   std::vector<cv::Point3f> big_armor_points_;
   std::vector<cv::Point3f> small_armor_points_;
   std::array<Eigen::Vector3d, 4> big_armor_points_eigen_;

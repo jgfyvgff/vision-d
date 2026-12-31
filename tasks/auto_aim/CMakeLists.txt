@@ -5,6 +5,7 @@ add_subdirectory(planner/tinympc)
 # 核心瞄准与规划算法不拥有设备和推理 SDK，供离线工具直接复用。
 add_library(auto_aim_core STATIC
     armor.cpp
+    rm2027_edge_fitter.cpp
     solver.cpp
     aimer.cpp
     target.cpp
@@ -24,6 +25,8 @@ if(SRM_VISION_BUILD_HARDWARE)
         classifier.cpp
         detector.cpp
         yolo.cpp
+        yolos/rm2027_detector.cpp
+        yolos/rm2027_pose.cpp
         yolos/yolov5.cpp
         yolos/yolov8.cpp
         yolos/yolo11.cpp
