@@ -94,6 +94,11 @@ public:
 
   std::vector<cv::Point2f> world2pixel(const std::vector<cv::Point3f> & worldPoints);
 
+  // 无副作用地按指定云台 IMU 四元数将世界系 3D 点投影到图像像素坐标（供动态跟踪 ROI 计算使用）。
+  std::optional<cv::Point2f> project_world_point(
+    const Eigen::Vector3d & xyz_in_world,
+    const Eigen::Quaterniond & q_imubody2imuabs) const;
+
 private:
   cv::Mat camera_matrix_;
   cv::Mat distort_coeffs_;

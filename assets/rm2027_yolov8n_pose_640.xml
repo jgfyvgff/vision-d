@@ -24198,7 +24198,7 @@
 			<author value="Ultralytics" />
 			<batch value="1" />
 			<channels value="3" />
-			<date value="2026-12-31T17:47:56.216728+08:00" />
+			<date value="2026-12-31T18:45:07.607048+08:00" />
 			<description value="Ultralytics YOLOv8n-pose model trained on /home/ljq/Desktop/ljq_zq/rm2027_yolo/rm2027_pose.yaml" />
 			<docs value="https://docs.ultralytics.com" />
 			<end2end value="False" />

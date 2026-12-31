@@ -708,6 +708,22 @@ double Solver::armor_reprojection_error(
 }
 
 // 世界坐标到像素坐标的转换
+std::optional<cv::Point2f> Solver::project_world_point(
+  const Eigen::Vector3d & xyz_in_world,
+  const Eigen::Quaterniond & q_imubody2imuabs) const
+{
+  if (!xyz_in_world.allFinite() || !q_imubody2imuabs.coeffs().allFinite()) {
+    return std::nullopt;
+  }
+  const Eigen::Matrix3d R_imubody2imuabs = q_imubody2imuabs.normalized().toRotationMatrix();
+  const Eigen::Matrix3d R_gimbal2world =
+    R_gimbal2imubody_.transpose() * R_imubody2imuabs * R_gimbal2imubody_;
+  const Eigen::Matrix3d R_world2camera = R_camera2gimbal_T_ * R_gimbal2world.transpose();
+  const Eigen::Vector3d p_cam = R_world2camera * xyz_in_world + t_gimbal2camera_;
+  if (!p_cam.allFinite() || p_cam.z() <= 0.15) return std::nullopt;
+  return project_camera_point(p_cam);
+}
+
 std::vector<cv::Point2f> Solver::world2pixel(const std::vector<cv::Point3f> & worldPoints)
 {
   Eigen::Matrix3d R_world2camera = R_camera2gimbal_.transpose() * R_gimbal2world_.transpose();

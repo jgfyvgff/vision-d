@@ -3,9 +3,14 @@
 enemy_color: "blue"
 
 #####-----RM2027 YOLOv8n-pose + 4边精修-----#####
+# 双引擎：lost 态全图搜寻用 640x640；tracking 态动态 1:1 局部裁剪送入 416x416（~150 FPS 且远距零缩放损失）
 yolo_name: rm2027_pose
-rm2027_pose_model_path: assets/rm2027_yolov8n_pose_640.xml
-rm2027_pose_input_size: 640
+rm2027_pose_model_path: assets/rm2027_yolov8n_pose.xml
+rm2027_pose_input_size: 416
+rm2027_pose_search_model_path: assets/rm2027_yolov8n_pose_640.xml
+rm2027_pose_search_input_size: 640
+rm2027_pose_dynamic_roi: true
+rm2027_pose_dynamic_roi_miss_fallback: 2
 rm2027_pose_score_threshold: 0.45
 rm2027_pose_nms_threshold: 0.40
 rm2027_pose_refine_edges: true

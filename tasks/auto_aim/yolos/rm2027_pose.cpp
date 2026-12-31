@@ -51,16 +51,17 @@ int lookup_armor_class_id(Color color, ArmorName name, ArmorType type)
 
 RM2027PoseDetector::RM2027PoseDetector(
   const std::string & config_path, bool debug, YoloPerformanceMode performance_mode,
-  std::shared_ptr<ov::CompiledModel> shared_model)
+  std::shared_ptr<ov::CompiledModel> shared_model,
+  std::shared_ptr<ov::CompiledModel> shared_search_model)
 : config_path_(config_path), debug_(debug), performance_mode_(performance_mode)
 {
   auto yaml = YAML::LoadFile(config_path);
-  model_path_ = yaml["rm2027_pose_model_path"].IsDefined()
-                  ? yaml["rm2027_pose_model_path"].as<std::string>()
-                  : "assets/rm2027_yolov8n_pose.xml";
+  track_engine_.model_path = yaml["rm2027_pose_model_path"].IsDefined()
+                               ? yaml["rm2027_pose_model_path"].as<std::string>()
+                               : "assets/rm2027_yolov8n_pose.xml";
   if (yaml["device"].IsDefined()) device_ = yaml["device"].as<std::string>();
   if (yaml["rm2027_pose_input_size"].IsDefined()) {
-    input_size_ = yaml["rm2027_pose_input_size"].as<int>();
+    track_engine_.input_size = yaml["rm2027_pose_input_size"].as<int>();
   }
   if (yaml["rm2027_pose_score_threshold"].IsDefined()) {
     score_threshold_ = yaml["rm2027_pose_score_threshold"].as<float>();
@@ -85,15 +86,35 @@ RM2027PoseDetector::RM2027PoseDetector(
     offset_ = cv::Point2f(static_cast<float>(x), static_cast<float>(y));
   }
 
+  init_engine(track_engine_, std::move(shared_model));
+
+  // 可选全图搜索模型（例如 640x640）：lost 态全图搜敌用高分辨率，tracking 态局部 ROI 用 416 1:1 零损失高速推理
+  if (yaml["rm2027_pose_search_model_path"].IsDefined()) {
+    const auto search_path = yaml["rm2027_pose_search_model_path"].as<std::string>();
+    if (!search_path.empty()) {
+      InferenceEngine search;
+      search.model_path = search_path;
+      search.input_size = yaml["rm2027_pose_search_input_size"].IsDefined()
+                            ? yaml["rm2027_pose_search_input_size"].as<int>()
+                            : 640;
+      init_engine(search, std::move(shared_search_model));
+      search_engine_ = std::move(search);
+    }
+  }
+}
+
+void RM2027PoseDetector::init_engine(
+  InferenceEngine & engine, std::shared_ptr<ov::CompiledModel> shared_model)
+{
   if (shared_model) {
-    compiled_model_ = std::move(shared_model);
+    engine.compiled_model = std::move(shared_model);
   } else {
-    auto model = core_.read_model(model_path_);
+    auto model = core_.read_model(engine.model_path);
     ov::preprocess::PrePostProcessor ppp(model);
     auto & input = ppp.input();
     input.tensor()
       .set_element_type(ov::element::u8)
-      .set_shape({1, input_size_, input_size_, 3})
+      .set_shape({1, engine.input_size, engine.input_size, 3})
       .set_layout("NHWC")
       .set_color_format(ov::preprocess::ColorFormat::BGR);
     input.model().set_layout("NCHW");
@@ -110,23 +131,83 @@ RM2027PoseDetector::RM2027PoseDetector(
     if (device_.rfind("GPU", 0) == 0) {
       props.emplace(ov::hint::inference_precision(ov::element::f16));
     }
-    compiled_model_ = std::make_shared<ov::CompiledModel>(
+    engine.compiled_model = std::make_shared<ov::CompiledModel>(
       core_.compile_model(model, device_, props));
   }
 
-  infer_request_ = compiled_model_->create_infer_request();
-  input_buffer_ = cv::Mat(input_size_, input_size_, CV_8UC3, cv::Scalar(114, 114, 114));
+  engine.infer_request = engine.compiled_model->create_infer_request();
+  engine.input_buffer = cv::Mat(
+    engine.input_size, engine.input_size, CV_8UC3, cv::Scalar(114, 114, 114));
+  engine.last_resized_size = cv::Size(0, 0);
 }
 
 std::unique_ptr<YOLOBase> RM2027PoseDetector::create_worker() const
 {
   return std::make_unique<RM2027PoseDetector>(
-    config_path_, debug_, performance_mode_, compiled_model_);
+    config_path_, debug_, performance_mode_, track_engine_.compiled_model,
+    search_engine_ ? search_engine_->compiled_model : nullptr);
 }
 
 std::list<Lightbar> RM2027PoseDetector::detect_lightbars(const cv::Mat & /*img*/)
 {
   return {};
+}
+
+std::list<Armor> RM2027PoseDetector::run_engine(
+  InferenceEngine & engine, const cv::Mat & raw_img,
+  const cv::Rect & crop_rect, int frame_count)
+{
+  const cv::Mat bgr_img = raw_img(crop_rect);
+  const int sz = engine.input_size;
+  double scale = 1.0;
+  int resized_w = bgr_img.cols;
+  int resized_h = bgr_img.rows;
+
+  // 若局部 ROI 尺寸 <= 模型输入尺寸，直接 1:1 零插值拷贝（消除双线性下采样损失）；否则等比缩放
+  if (bgr_img.cols <= sz && bgr_img.rows <= sz) {
+    scale = 1.0;
+    resized_w = bgr_img.cols;
+    resized_h = bgr_img.rows;
+  } else {
+    scale = std::min(
+      static_cast<double>(sz) / static_cast<double>(bgr_img.rows),
+      static_cast<double>(sz) / static_cast<double>(bgr_img.cols));
+    resized_w = std::max(1, static_cast<int>(std::lround(bgr_img.cols * scale)));
+    resized_h = std::max(1, static_cast<int>(std::lround(bgr_img.rows * scale)));
+  }
+
+  const cv::Size target_size(resized_w, resized_h);
+  if (target_size != engine.last_resized_size) {
+    engine.input_buffer.setTo(cv::Scalar(114, 114, 114));
+    engine.last_resized_size = target_size;
+  }
+
+  cv::Mat dst_roi = engine.input_buffer(cv::Rect(0, 0, resized_w, resized_h));
+  if (scale == 1.0) {
+    bgr_img.copyTo(dst_roi);
+  } else {
+    cv::resize(bgr_img, dst_roi, target_size);
+  }
+
+  ov::Tensor input_tensor(
+    ov::element::u8,
+    {1, static_cast<std::size_t>(sz), static_cast<std::size_t>(sz), 3},
+    engine.input_buffer.data);
+
+  engine.infer_request.set_input_tensor(input_tensor);
+  engine.infer_request.infer();
+
+  auto output_tensor = engine.infer_request.get_output_tensor(0);
+  const auto output_shape = output_tensor.get_shape();
+  if (output_shape.size() != 3) return {};
+  const cv::Mat output(
+    static_cast<int>(output_shape[1]), static_cast<int>(output_shape[2]),
+    CV_32F, output_tensor.data());
+
+  return parse(
+    scale, output, raw_img,
+    cv::Point2f(static_cast<float>(crop_rect.x), static_cast<float>(crop_rect.y)),
+    frame_count);
 }
 
 std::list<Armor> RM2027PoseDetector::detect(const cv::Mat & raw_img, int frame_count)
@@ -136,57 +217,45 @@ std::list<Armor> RM2027PoseDetector::detect(const cv::Mat & raw_img, int frame_c
     return {};
   }
 
-  cv::Mat bgr_img;
+  cv::Rect crop_rect(0, 0, raw_img.cols, raw_img.rows);
   if (use_roi_) {
     cv::Rect r = roi_;
     if (r.width == -1) r.width = raw_img.cols - r.x;
     if (r.height == -1) r.height = raw_img.rows - r.y;
-    r &= cv::Rect(0, 0, raw_img.cols, raw_img.rows);
+    r &= crop_rect;
     if (r.empty()) return {};
-    bgr_img = raw_img(r);
-  } else {
-    bgr_img = raw_img;
+    crop_rect = r;
   }
 
-  const double scale = std::min(
-    static_cast<double>(input_size_) / static_cast<double>(bgr_img.rows),
-    static_cast<double>(input_size_) / static_cast<double>(bgr_img.cols));
-  const int resized_w = std::max(1, static_cast<int>(std::lround(bgr_img.cols * scale)));
-  const int resized_h = std::max(1, static_cast<int>(std::lround(bgr_img.rows * scale)));
-  const cv::Size target_size(resized_w, resized_h);
-  if (target_size != last_resized_size_) {
-    input_buffer_.setTo(cv::Scalar(114, 114, 114));
-    last_resized_size_ = target_size;
+  InferenceEngine & engine = search_engine_ ? *search_engine_ : track_engine_;
+  return run_engine(engine, raw_img, crop_rect, frame_count);
+}
+
+std::list<Armor> RM2027PoseDetector::detect_in_roi(
+  const cv::Mat & raw_img, const cv::Rect & roi, int frame_count)
+{
+  if (raw_img.empty()) {
+    tools::logger()->warn("[RM2027Pose] Empty img!");
+    return {};
   }
-
-  // 左上对齐贴图（pad_x = 0, pad_y = 0），与 YOLOV8 一致且无需减偏移
-  cv::resize(bgr_img, input_buffer_(cv::Rect(0, 0, resized_w, resized_h)), target_size);
-  ov::Tensor input_tensor(
-    ov::element::u8,
-    {1, static_cast<std::size_t>(input_size_), static_cast<std::size_t>(input_size_), 3},
-    input_buffer_.data);
-
-  infer_request_.set_input_tensor(input_tensor);
-  infer_request_.infer();
-
-  auto output_tensor = infer_request_.get_output_tensor(0);
-  const auto output_shape = output_tensor.get_shape();
-  if (output_shape.size() != 3) return {};
-  const cv::Mat output(
-    static_cast<int>(output_shape[1]), static_cast<int>(output_shape[2]),
-    CV_32F, output_tensor.data());
-
-  return parse(scale, output, raw_img, frame_count);
+  const cv::Rect clamped = roi & cv::Rect(0, 0, raw_img.cols, raw_img.rows);
+  if (clamped.width < 32 || clamped.height < 32) {
+    return detect(raw_img, frame_count);
+  }
+  return run_engine(track_engine_, raw_img, clamped, frame_count);
 }
 
 std::list<Armor> RM2027PoseDetector::postprocess(
   double scale, cv::Mat & output, const cv::Mat & bgr_img, int frame_count)
 {
-  return parse(scale, output, bgr_img, frame_count);
+  return parse(
+    scale, output, bgr_img,
+    use_roi_ ? offset_ : cv::Point2f(0.0f, 0.0f), frame_count);
 }
 
 std::list<Armor> RM2027PoseDetector::parse(
-  double scale, const cv::Mat & output, const cv::Mat & raw_img, int /*frame_count*/)
+  double scale, const cv::Mat & output, const cv::Mat & raw_img,
+  const cv::Point2f & active_offset, int /*frame_count*/)
 {
   // 输出布局: [4 + 12 + 8, num_anchors] = [24, 3549]
   if (output.rows < 4 + kNumRm2027Classes + 8 || output.cols <= 0 || output.type() != CV_32F) {
@@ -242,15 +311,15 @@ std::list<Armor> RM2027PoseDetector::parse(
     std::array<cv::Point2f, 4> kps{};
     for (int i = 0; i < 4; ++i) {
       kps[i] = {
-        kp_rows[i * 2][c] * inv_scale + (use_roi_ ? offset_.x : 0.0f),
-        kp_rows[i * 2 + 1][c] * inv_scale + (use_roi_ ? offset_.y : 0.0f)};
+        kp_rows[i * 2][c] * inv_scale + active_offset.x,
+        kp_rows[i * 2 + 1][c] * inv_scale + active_offset.y};
     }
 
     ids.push_back(best_id);
     confidences.push_back(best_score);
     boxes.emplace_back(
-      left + (use_roi_ ? static_cast<int>(offset_.x) : 0),
-      top + (use_roi_ ? static_cast<int>(offset_.y) : 0), bw, bh);
+      left + static_cast<int>(std::lround(active_offset.x)),
+      top + static_cast<int>(std::lround(active_offset.y)), bw, bh);
     kpts_list.push_back(kps);
   }
 

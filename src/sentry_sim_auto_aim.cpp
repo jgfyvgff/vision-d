@@ -65,6 +65,8 @@ struct SimRuntimeOptions
   double aim_lateral_velocity_tau_ms = 100.0;
   bool use_configured_aim_speed = true;
   double configured_aim_speed = 25.0;
+  bool dynamic_roi = false;
+  int dynamic_roi_miss_fallback = 2;
   int max_frames = 0;
 };
 
@@ -98,6 +100,13 @@ SimRuntimeOptions load_sim_options(const cv::CommandLineParser & cli)
     opts.use_configured_aim_speed = true;
     opts.configured_aim_speed = yaml["aim_bullet_speed_mps"].as<double>();
     opts.bullet_speed_mps = opts.configured_aim_speed;
+  }
+  if (yaml["rm2027_pose_dynamic_roi"]) {
+    opts.dynamic_roi = yaml["rm2027_pose_dynamic_roi"].as<bool>();
+  }
+  if (yaml["rm2027_pose_dynamic_roi_miss_fallback"]) {
+    opts.dynamic_roi_miss_fallback =
+      std::max(1, yaml["rm2027_pose_dynamic_roi_miss_fallback"].as<int>());
   }
 
   if (cli.get<bool>("no-show")) opts.show_requested = false;
@@ -274,6 +283,9 @@ int run(int argc, char * argv[])
   double current_fps = 0.0;
   auto last_log_at = std::chrono::steady_clock::now();
   bool prev_auto_aim_enabled = false;
+  std::optional<auto_aim::Target> last_track_target;
+  int roi_miss_streak = 0;
+  std::uint64_t roi_frames = 0;
 
   while (!exiter.exit()) {
     if (opts.max_frames > 0 && processed_frames >= static_cast<std::uint64_t>(opts.max_frames)) {
@@ -314,13 +326,54 @@ int run(int argc, char * argv[])
       frame.sim_timestamp_ns);
 
     const auto detect_started_at = std::chrono::steady_clock::now();
-    auto detected_armors = yolo.detect(frame.bgr, static_cast<int>(frame.seq));
+    std::optional<cv::Rect> active_dynamic_roi;
+    if (opts.dynamic_roi && last_track_target &&
+        roi_miss_streak < opts.dynamic_roi_miss_fallback) {
+      auto pred_target = *last_track_target;
+      pred_target.predict(frame.received_at);
+      const auto x = pred_target.ekf_x();
+      const double pred_dist = std::hypot(x[0], x[2]);
+      if (std::isfinite(pred_dist) && pred_dist >= 1.5) {
+        const auto uv_opt = aim_core.solver().project_world_point(
+          Eigen::Vector3d(x[0], x[2], x[4]), feedback.matched_pose.q);
+        if (uv_opt && std::isfinite(uv_opt->x) && std::isfinite(uv_opt->y)) {
+          const int crop_side = (pred_dist >= 2.8) ? 416 : 544;
+          const int w = std::min(crop_side, frame.bgr.cols);
+          const int h = std::min(crop_side, frame.bgr.rows);
+          const int rx = std::clamp(
+            static_cast<int>(std::lround(uv_opt->x)) - w / 2, 0, frame.bgr.cols - w);
+          const int ry = std::clamp(
+            static_cast<int>(std::lround(uv_opt->y)) - h / 2, 0, frame.bgr.rows - h);
+          active_dynamic_roi = cv::Rect(rx, ry, w, h);
+        }
+      }
+    }
+
+    auto detected_armors = active_dynamic_roi
+      ? yolo.detect_in_roi(frame.bgr, *active_dynamic_roi, static_cast<int>(frame.seq))
+      : yolo.detect(frame.bgr, static_cast<int>(frame.seq));
+    if (active_dynamic_roi) {
+      ++roi_frames;
+      if (detected_armors.empty()) {
+        ++roi_miss_streak;
+      } else {
+        roi_miss_streak = 0;
+      }
+    } else if (!detected_armors.empty()) {
+      roi_miss_streak = 0;
+    }
     auto detected_lightbars = yolo.detect_lightbars(frame.bgr);
     const double detect_ms = tools::duration_ms(std::chrono::steady_clock::now() - detect_started_at);
 
     auto tracking = aim_core.track(
       std::move(detected_armors), std::move(detected_lightbars),
       frame.received_at, feedback.matched_pose);
+    if (!tracking.targets.empty() && tracking.tracker_state != "lost") {
+      last_track_target = tracking.targets.front();
+    } else {
+      last_track_target.reset();
+      roi_miss_streak = 0;
+    }
 
     auto aiming = aim_core.plan(
       tracking, frame.received_at, feedback.gimbal_state, speed_config);
@@ -384,6 +437,7 @@ int run(int argc, char * argv[])
         {"steady_ns", tools::steady_ns(frame.received_at)},
         {"auto_aim_enabled", frame.auto_aim_enabled ? 1 : 0},
         {"detect_ms", detect_ms},
+        {"roi_active", active_dynamic_roi.has_value() ? 1 : 0},
         {"detected_armors", tracking.detected_armor_count},
         {"detected_lightbars", tracking.detected_lightbar_count},
         {"tracker_state", tracking.tracker_state},
@@ -487,6 +541,7 @@ int run(int argc, char * argv[])
         const auto angles_snapshot = feedback.angles;
         const auto cmd_snapshot = final_cmd;
         const auto dist_snapshot = target_distance;
+        const auto roi_snapshot = active_dynamic_roi;
         debug_display->submit(
           "vision-d -> Daedalus",
           [frame_bgr = std::move(frame_bgr), frame_seq, auto_aim_on,
@@ -496,11 +551,19 @@ int run(int argc, char * argv[])
            det_armor_cnt, det_lightbar_cnt,
            solver_snapshot = std::move(solver_snapshot), aim_point_snapshot,
            aimer_called_snapshot, fps_snapshot, tx_snapshot, fire_snapshot,
-           direct_snapshot, angles_snapshot, cmd_snapshot, dist_snapshot]() {
+           direct_snapshot, angles_snapshot, cmd_snapshot, dist_snapshot, roi_snapshot]() {
             auto debug_image = auto_aim::render_debug_view(
               frame_bgr, frame_seq, armors_snapshot, targets_snapshot,
               solver_snapshot, aim_point_snapshot, aimer_called_snapshot,
               tracker_state_snapshot, cmd_snapshot);
+            if (roi_snapshot) {
+              cv::rectangle(debug_image, *roi_snapshot, cv::Scalar(255, 220, 0), 1, cv::LINE_AA);
+              cv::putText(
+                debug_image,
+                fmt::format("ROI {}x{}", roi_snapshot->width, roi_snapshot->height),
+                cv::Point(roi_snapshot->x + 6, std::max(18, roi_snapshot->y + 18)),
+                cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 220, 0), 1, cv::LINE_AA);
+            }
             sentry::TrackingFrame hud_tracking;
             hud_tracking.tracker_state = tracker_state_snapshot;
             hud_tracking.detected_armor_count = det_armor_cnt;
@@ -540,8 +603,8 @@ int run(int argc, char * argv[])
   if (debug_display) debug_display->stop();
 
   tools::logger()->info(
-    "[SimAutoAim] Summary: frames={} detected={} tracking={} fire_cmds={}",
-    processed_frames, detected_frames, tracking_frames, fire_frames);
+    "[SimAutoAim] Summary: frames={} detected={} tracking={} fire_cmds={} roi_frames={}",
+    processed_frames, detected_frames, tracking_frames, fire_frames, roi_frames);
   return 0;
 }
 }  // namespace

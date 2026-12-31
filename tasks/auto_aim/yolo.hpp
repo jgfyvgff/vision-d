@@ -22,6 +22,13 @@ public:
   virtual ~YOLOBase() = default;
 
   virtual std::list<Armor> detect(const cv::Mat & img, int frame_count) = 0;
+  // 在指定动态 ROI 窗口内运行检测并自动把输出框与角点变换回原图坐标系；默认回退全图检测。
+  virtual std::list<Armor> detect_in_roi(
+    const cv::Mat & img, const cv::Rect & roi, int frame_count)
+  {
+    (void)roi;
+    return detect(img, frame_count);
+  }
   virtual std::list<Lightbar> detect_lightbars(const cv::Mat & img) = 0;
 
   virtual std::list<Armor> postprocess(
@@ -41,6 +48,9 @@ public:
   std::unique_ptr<YOLO> create_worker() const;
 
   std::list<Armor> detect(const cv::Mat & img, int frame_count = -1);
+
+  std::list<Armor> detect_in_roi(
+    const cv::Mat & img, const cv::Rect & roi, int frame_count = -1);
 
   std::list<Lightbar> detect_lightbars(const cv::Mat & img);
 

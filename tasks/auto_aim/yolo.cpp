@@ -60,6 +60,12 @@ std::list<Armor> YOLO::detect(const cv::Mat & img, int frame_count)
   return yolo_->detect(img, frame_count);
 }
 
+std::list<Armor> YOLO::detect_in_roi(
+  const cv::Mat & img, const cv::Rect & roi, int frame_count)
+{
+  return yolo_->detect_in_roi(img, roi, frame_count);
+}
+
 std::list<Lightbar> YOLO::detect_lightbars(const cv::Mat & img)
 {
   return yolo_->detect_lightbars(img);
