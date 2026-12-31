@@ -67,6 +67,7 @@ struct SimRuntimeOptions
   double configured_aim_speed = 25.0;
   bool dynamic_roi = false;
   int dynamic_roi_miss_fallback = 2;
+  int track_input_size = 416;
   int max_frames = 0;
 };
 
@@ -107,6 +108,9 @@ SimRuntimeOptions load_sim_options(const cv::CommandLineParser & cli)
   if (yaml["rm2027_pose_dynamic_roi_miss_fallback"]) {
     opts.dynamic_roi_miss_fallback =
       std::max(1, yaml["rm2027_pose_dynamic_roi_miss_fallback"].as<int>());
+  }
+  if (yaml["rm2027_pose_input_size"]) {
+    opts.track_input_size = std::max(256, yaml["rm2027_pose_input_size"].as<int>());
   }
 
   if (cli.get<bool>("no-show")) opts.show_requested = false;
@@ -337,7 +341,9 @@ int run(int argc, char * argv[])
         const auto uv_opt = aim_core.solver().project_world_point(
           Eigen::Vector3d(x[0], x[2], x[4]), feedback.matched_pose.q);
         if (uv_opt && std::isfinite(uv_opt->x) && std::isfinite(uv_opt->y)) {
-          const int crop_side = (pred_dist >= 2.8) ? 416 : 544;
+          const int crop_side = (pred_dist >= 2.8)
+                                  ? opts.track_input_size
+                                  : std::max(opts.track_input_size, 544);
           const int w = std::min(crop_side, frame.bgr.cols);
           const int h = std::min(crop_side, frame.bgr.rows);
           const int rx = std::clamp(

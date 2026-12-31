@@ -207,6 +207,55 @@ int main(int argc, char ** argv)
   fmt::print("Mean C++ OpenVINO + 4-edge refine latency: {:.2f} ms | total_det={} | saved: {}\n",
     total_ms / static_cast<double>(samples.size()), total_det, out_img);
 
+  if (argc > 3 && std::string(argv[3]) == "--fps-bench") {
+    cv::Mat bench_img = cv::imread(
+      "/home/ljq/.gemini/antigravity/brain/858583eb-c873-448c-a570-6d4a35ccbaa3/scratch/fp_raw_20.png");
+    if (bench_img.empty()) bench_img = warm;
+    const cv::Rect roi416(
+      std::max(0, std::min(bench_img.cols - 416, 958 - 208)),
+      std::max(0, std::min(bench_img.rows - 416, 338 - 208)),
+      std::min(416, bench_img.cols), std::min(416, bench_img.rows));
+
+    // Warmup both engines
+    for (int i = 0; i < 15; ++i) {
+      (void)yolo.detect_in_roi(bench_img, roi416, i);
+      (void)yolo.detect(bench_img, i);
+    }
+
+    auto bench_fn = [](auto fn, int iters) {
+      std::vector<double> ts;
+      ts.reserve(iters);
+      int det_sum = 0;
+      for (int i = 0; i < iters; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto res = fn(i);
+        ts.push_back(std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t0).count());
+        det_sum += static_cast<int>(res.size());
+      }
+      std::sort(ts.begin(), ts.end());
+      const double mean = std::accumulate(ts.begin(), ts.end(), 0.0) / static_cast<double>(ts.size());
+      const double p50 = ts[ts.size() / 2];
+      const double p95 = ts[static_cast<std::size_t>(0.95 * (ts.size() - 1))];
+      return std::tuple<double, double, double, int>{mean, p50, p95, det_sum};
+    };
+
+    const auto [r_mean, r_p50, r_p95, r_det] = bench_fn(
+      [&](int i) { return yolo.detect_in_roi(bench_img, roi416, i); }, 200);
+    const auto [f_mean, f_p50, f_p95, f_det] = bench_fn(
+      [&](int i) { return yolo.detect(bench_img, i); }, 100);
+    fmt::print("\n=== C++ END-TO-END 150 FPS BUDGET BENCHMARK (1-worker LATENCY, incl. 4-edge refine) ===\n");
+    fmt::print(
+      "  Tracking 1:1 ROI (416 INT8): mean={:.2f}ms  p50={:.2f}ms  p95={:.2f}ms  ({:.0f} FPS)  det/fr={:.2f}\n",
+      r_mean, r_p50, r_p95, 1000.0 / r_mean, r_det / 200.0);
+    fmt::print(
+      "  Lost Full-Frame  (640 INT8): mean={:.2f}ms  p50={:.2f}ms  p95={:.2f}ms  ({:.0f} FPS)  det/fr={:.2f}\n",
+      f_mean, f_p50, f_p95, 1000.0 / f_mean, f_det / 100.0);
+    fmt::print(
+      "  150 FPS frame budget = 6.67 ms | Tracking headroom = +{:.2f} ms | Lost-search headroom = {:+.2f} ms\n",
+      6.667 - r_mean, 6.667 - f_mean);
+  }
+
   if (argc > 3 && std::string(argv[3]) == "--val-bench") {
     const std::string lbl_dir = "/home/ljq/Desktop/ljq_zq/rm2027_yolo/dataset/labels/val";
     std::map<std::string, std::vector<double>> errs;
