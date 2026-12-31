@@ -2,12 +2,11 @@
 # 架构：12类 YOLOv8n-pose (416x416, OpenVINO) 输出类别 + 4虚拟角点先验 -> rm2027_edge_fitter Tier 1/2/3 精修。
 enemy_color: "blue"
 
-#####-----RM2027 YOLOv8n-pose + 4边精修-----#####
-# 双引擎 INT8（保护尾部回归/DFL头 41 算子，零精度回退）：
-# - tracking 态动态 1:1 局部裁剪送入 416x416 INT8（~3.3 ms 含 4 边精修，>300 FPS 单线程 / >440 FPS 双通道）
-# - lost 态全图搜寻用 640x640 INT8（~5.6 ms，单线程亦 >170 FPS，稳压 150 FPS 6.67 ms 帧周期）
+#####-----RM2027 异构双引擎 INT8 + 4边精修-----#####
+# - tracking 态（99%+ 帧）：YOLO26n-pose 416 INT8（2.53 MB，1:1 局部裁剪 ~3.01 ms = 332 FPS 单线程 / 448 FPS 双通道，857 目标召回 99.53%，0/45 负样本）
+# - lost 态（<1% 帧）：YOLOv8n-pose v4 640 INT8（3.22 MB，纯 CNN 无 C2PSA 跨分辨率误检，~5.65 ms = 177 FPS 单线程，0/45 负样本）
 yolo_name: rm2027_pose
-rm2027_pose_model_path: assets/rm2027_yolov8n_pose_int8.xml
+rm2027_pose_model_path: assets/rm2027_yolo26n_pose_int8.xml
 rm2027_pose_input_size: 416
 rm2027_pose_search_model_path: assets/rm2027_yolov8n_pose_640_int8.xml
 rm2027_pose_search_input_size: 640
@@ -199,7 +198,7 @@ runtime:
     enable_tx: true
     enable_fire: true
     show: true
-    debug_udp: false
+    debug_udp: true
     debug_jsonl_path: ""
     record_video_path: ""
     bullet_speed_mps: 25.0
