@@ -211,14 +211,14 @@ int main(int argc, char ** argv)
     cv::Mat bench_img = cv::imread(
       "/home/ljq/.gemini/antigravity/brain/858583eb-c873-448c-a570-6d4a35ccbaa3/scratch/fp_raw_20.png");
     if (bench_img.empty()) bench_img = warm;
-    const cv::Rect roi416(
-      std::max(0, std::min(bench_img.cols - 416, 958 - 208)),
-      std::max(0, std::min(bench_img.rows - 416, 338 - 208)),
-      std::min(416, bench_img.cols), std::min(416, bench_img.rows));
+    const cv::Rect roi_track(
+      std::max(0, std::min(bench_img.cols - 512, 958 - 256)),
+      std::max(0, std::min(bench_img.rows - 512, 338 - 256)),
+      std::min(512, bench_img.cols), std::min(512, bench_img.rows));
 
-    // Warmup both engines
+    // Warmup both paths
     for (int i = 0; i < 15; ++i) {
-      (void)yolo.detect_in_roi(bench_img, roi416, i);
+      (void)yolo.detect_in_roi(bench_img, roi_track, i);
       (void)yolo.detect(bench_img, i);
     }
 
@@ -241,19 +241,48 @@ int main(int argc, char ** argv)
     };
 
     const auto [r_mean, r_p50, r_p95, r_det] = bench_fn(
-      [&](int i) { return yolo.detect_in_roi(bench_img, roi416, i); }, 200);
+      [&](int i) { return yolo.detect_in_roi(bench_img, roi_track, i); }, 200);
     const auto [f_mean, f_p50, f_p95, f_det] = bench_fn(
       [&](int i) { return yolo.detect(bench_img, i); }, 100);
     fmt::print("\n=== C++ END-TO-END 150 FPS BUDGET BENCHMARK (1-worker LATENCY, incl. 4-edge refine) ===\n");
     fmt::print(
-      "  Tracking 1:1 ROI (416 INT8): mean={:.2f}ms  p50={:.2f}ms  p95={:.2f}ms  ({:.0f} FPS)  det/fr={:.2f}\n",
+      "  Tracking 1:1 ROI : mean={:.2f}ms  p50={:.2f}ms  p95={:.2f}ms  ({:.0f} FPS)  det/fr={:.2f}\n",
       r_mean, r_p50, r_p95, 1000.0 / r_mean, r_det / 200.0);
     fmt::print(
-      "  Lost Full-Frame  (640 INT8): mean={:.2f}ms  p50={:.2f}ms  p95={:.2f}ms  ({:.0f} FPS)  det/fr={:.2f}\n",
+      "  Lost Full-Frame  : mean={:.2f}ms  p50={:.2f}ms  p95={:.2f}ms  ({:.0f} FPS)  det/fr={:.2f}\n",
       f_mean, f_p50, f_p95, 1000.0 / f_mean, f_det / 100.0);
     fmt::print(
       "  150 FPS frame budget = 6.67 ms | Tracking headroom = +{:.2f} ms | Lost-search headroom = {:+.2f} ms\n",
       6.667 - r_mean, 6.667 - f_mean);
+
+    fmt::print("\n=== C++ FULL-PIPELINE (incl. full-res NCC + 4-edge) 5.4m OUTPOST CHECK ===\n");
+    const std::array<std::pair<std::string, cv::Point>, 5> outpost_frames{{
+      {"fp_raw_10.png", {865, 410}},
+      {"fp_raw_15.png", {849, 378}},
+      {"fp_raw_20.png", {958, 338}},
+      {"fp_raw_25.png", {947, 342}},
+      {"fp_raw_30.png", {941, 358}},
+    }};
+    for (const auto & [fn, ctr] : outpost_frames) {
+      cv::Mat im = cv::imread(
+        "/home/ljq/.gemini/antigravity/brain/858583eb-c873-448c-a570-6d4a35ccbaa3/scratch/" + fn);
+      if (im.empty()) continue;
+      auto ff = yolo.detect(im, 0);
+      const cv::Rect r(
+        std::max(0, std::min(im.cols - 512, ctr.x - 256)),
+        std::max(0, std::min(im.rows - 512, ctr.y - 256)),
+        std::min(512, im.cols), std::min(512, im.rows));
+      auto rr = yolo.detect_in_roi(im, r, 0);
+      auto fmt_list = [](const std::list<auto_aim::Armor> & ls) {
+        if (ls.empty()) return std::string("MISS");
+        std::string s;
+        for (const auto & a : ls) {
+          s += fmt::format("{}_{}:{:.2f} ", auto_aim::COLORS[a.color], auto_aim::ARMOR_NAMES[a.name], a.confidence);
+        }
+        return s;
+      };
+      fmt::print("  {:13s} | FULL: {:34s} | ROI: {}\n", fn, fmt_list(ff), fmt_list(rr));
+    }
   }
 
   if (argc > 3 && std::string(argv[3]) == "--val-bench") {

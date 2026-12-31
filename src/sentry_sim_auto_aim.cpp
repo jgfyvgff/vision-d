@@ -341,9 +341,9 @@ int run(int argc, char * argv[])
         const auto uv_opt = aim_core.solver().project_world_point(
           Eigen::Vector3d(x[0], x[2], x[4]), feedback.matched_pose.q);
         if (uv_opt && std::isfinite(uv_opt->x) && std::isfinite(uv_opt->y)) {
-          const int crop_side = (pred_dist >= 2.8)
+          const int crop_side = (pred_dist >= 2.6)
                                   ? opts.track_input_size
-                                  : std::max(opts.track_input_size, 544);
+                                  : std::max(opts.track_input_size, 640);
           const int w = std::min(crop_side, frame.bgr.cols);
           const int h = std::min(crop_side, frame.bgr.rows);
           const int rx = std::clamp(

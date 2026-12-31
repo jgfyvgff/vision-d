@@ -2,14 +2,13 @@
 # 架构：12类 YOLOv8n-pose (416x416, OpenVINO) 输出类别 + 4虚拟角点先验 -> rm2027_edge_fitter Tier 1/2/3 精修。
 enemy_color: "blue"
 
-#####-----RM2027 异构双引擎 INT8 + 4边精修-----#####
-# - tracking 态（99%+ 帧）：YOLO26n-pose 416 INT8（2.53 MB，1:1 局部裁剪 ~3.01 ms = 332 FPS 单线程 / 448 FPS 双通道，857 目标召回 99.53%，0/45 负样本）
-# - lost 态（<1% 帧）：YOLOv8n-pose v4 640 INT8（3.22 MB，纯 CNN 无 C2PSA 跨分辨率误检，~5.65 ms = 177 FPS 单线程，0/45 负样本）
+#####-----RM2027 单模型 YOLO26n-pose 512 INT8 + 4边精修-----#####
+# 彻底统一为单模型纯 YOLO26n-pose（2.55 MB，20 epoch 原生 640 微调 + 512 INT8 量化，保护 C2PSA 与 Pose26 尾部 37 算子）：
+# - tracking 态（1:1 512x512 局部 ROI，>=2.6 m 零缩放）：~3.74 ms / p95 4.06 ms（267 FPS 单线程 / 346 FPS 双通道）
+# - lost 态（全图 1440x1080 -> 512）：~3.99 ms / p95 4.23 ms（251 FPS 单线程 / 346 FPS 双通道）
 yolo_name: rm2027_pose
-rm2027_pose_model_path: assets/rm2027_yolo26n_pose_int8.xml
-rm2027_pose_input_size: 416
-rm2027_pose_search_model_path: assets/rm2027_yolov8n_pose_640_int8.xml
-rm2027_pose_search_input_size: 640
+rm2027_pose_model_path: assets/rm2027_yolo26n_pose_512_int8.xml
+rm2027_pose_input_size: 512
 rm2027_pose_dynamic_roi: true
 rm2027_pose_dynamic_roi_miss_fallback: 2
 rm2027_pose_score_threshold: 0.45
